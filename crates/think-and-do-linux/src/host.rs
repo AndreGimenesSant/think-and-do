@@ -14,7 +14,8 @@ use crate::protocol::{
 use crate::wl_input::{FakeInput, InputBackend, OutputRect, ReadOnlyInput};
 use serde_json::{json, Value};
 use std::env;
-use std::io::{BufReader, ErrorKind, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,7 @@ const LOOP_TICK: Duration = Duration::from_millis(50);
 const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(1200);
 const STARTUP_ENGINE_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const ENGINE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_INITIAL: Duration = Duration::from_secs(2);
 const RECONNECT_MAX: Duration = Duration::from_secs(10);
@@ -318,9 +320,59 @@ struct Waiter {
     steps_run: u32,
 }
 
+fn write_all_with_timeout(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        match stream.write(&bytes[written..]) {
+            Ok(0) => return Err("engine closed connection during write".to_string()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err("engine write timed out".to_string());
+                }
+                let rem_ms = (deadline - now)
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+                if rc == 0 {
+                    return Err("engine write timed out".to_string());
+                }
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(format!("engine write poll error: {err}"));
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    && (pfd.revents & libc::POLLOUT) == 0
+                {
+                    return Err("engine socket closed during write".to_string());
+                }
+            }
+            Err(e) => return Err(format!("engine write error: {e}")),
+        }
+    }
+    Ok(())
+}
+
 struct EngineConn {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    stream: UnixStream,
+    recv_buf: Vec<u8>,
+    oversized_discard: bool,
+    broken: bool,
     session_id: String,
 }
 
@@ -335,7 +387,7 @@ impl EngineConn {
         startup_budget: Duration,
     ) -> Result<Self, String> {
         let deadline = Instant::now() + startup_budget;
-        let stream = loop {
+        let mut stream = loop {
             match UnixStream::connect(&paths.brain_sock) {
                 Ok(s) => break s,
                 Err(e) => {
@@ -351,9 +403,7 @@ impl EngineConn {
         };
         let _ = verify_peer_uid(&stream, None).map_err(|e| e.to_string())?;
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-        let writer = stream.try_clone().map_err(|e| e.to_string())?;
-        let mut reader = BufReader::new(stream);
+        stream.set_write_timeout(Some(ENGINE_WRITE_TIMEOUT)).ok();
 
         let open_env = build_envelope(
             "open_session",
@@ -369,9 +419,9 @@ impl EngineConn {
             }),
         );
         let wire = encode_envelope(&open_env, BRAIN_MAX_LINE_BYTES).map_err(|e| e.to_string())?;
-        let mut w_ref = &writer;
-        w_ref.write_all(&wire).map_err(|e| e.to_string())?;
+        write_all_with_timeout(&mut stream, &wire, ENGINE_WRITE_TIMEOUT)?;
 
+        let mut reader = BufReader::new(stream);
         let raw = read_ndjson_line(&mut reader, BRAIN_MAX_LINE_BYTES)
             .map_err(|e| format!("handshake read failed: {e}"))?
             .map_err(|e| e.to_string())?
@@ -388,18 +438,25 @@ impl EngineConn {
             .unwrap_or("")
             .to_string();
 
-        reader
-            .get_ref()
+        // Preserve any bytes that arrived after the session_ready newline in the same read().
+        let leftover = reader.buffer().to_vec();
+        let stream = reader.into_inner();
+        stream
             .set_nonblocking(true)
             .map_err(|e| e.to_string())?;
         Ok(Self {
-            reader,
-            writer,
+            stream,
+            recv_buf: leftover,
+            oversized_discard: false,
+            broken: false,
             session_id,
         })
     }
 
     fn send(&mut self, msg: &str, body: Value) -> Result<(), String> {
+        if self.broken {
+            return Err("engine connection broken".to_string());
+        }
         let sid = if self.session_id.is_empty() {
             None
         } else {
@@ -407,34 +464,127 @@ impl EngineConn {
         };
         let env = build_envelope(msg, sid, body);
         let wire = encode_envelope(&env, BRAIN_MAX_LINE_BYTES).map_err(|e| e.to_string())?;
-        self.writer.write_all(&wire).map_err(|e| e.to_string())
+        // Never leave a partial NDJSON line in the kernel buffer: poll POLLOUT until complete
+        // or mark the connection broken so the daemon reconnects cleanly.
+        if let Err(err) = write_all_with_timeout(&mut self.stream, &wire, ENGINE_WRITE_TIMEOUT) {
+            self.broken = true;
+            return Err(err);
+        }
+        Ok(())
     }
 
-    /// Non-blocking poll for incoming envelopes. Returns `Ok(None)` on WouldBlock, `Err` on disconnect.
+    fn pop_buffered_line(&mut self) -> Option<Result<Vec<u8>, crate::protocol::ProtocolError>> {
+        if self.oversized_discard {
+            if let Some(pos) = self.recv_buf.iter().position(|&b| b == b'\n') {
+                self.recv_buf.drain(0..=pos);
+                self.oversized_discard = false;
+                return Some(Err(crate::protocol::ProtocolError::new(
+                    error_code::FRAME_TOO_LARGE,
+                    format!("NDJSON line exceeds {BRAIN_MAX_LINE_BYTES} bytes"),
+                    true,
+                )));
+            }
+            self.recv_buf.clear();
+            return None;
+        }
+        if let Some(pos) = self.recv_buf.iter().position(|&b| b == b'\n') {
+            if pos + 1 > BRAIN_MAX_LINE_BYTES {
+                self.recv_buf.drain(0..=pos);
+                return Some(Err(crate::protocol::ProtocolError::new(
+                    error_code::FRAME_TOO_LARGE,
+                    format!("NDJSON line exceeds {BRAIN_MAX_LINE_BYTES} bytes"),
+                    true,
+                )));
+            }
+            let line: Vec<u8> = self.recv_buf.drain(0..=pos).collect();
+            return Some(Ok(line));
+        }
+        if self.recv_buf.len() > BRAIN_MAX_LINE_BYTES {
+            self.recv_buf.clear();
+            self.oversized_discard = true;
+        }
+        None
+    }
+
+    /// Non-blocking poll for incoming envelopes, retaining partial lines across `WouldBlock`.
     fn try_recv(&mut self) -> Result<Option<Envelope>, String> {
-        match read_ndjson_line(&mut self.reader, BRAIN_MAX_LINE_BYTES) {
-            Ok(Ok(Some(bytes))) => {
+        if self.broken {
+            return Err("engine connection broken".to_string());
+        }
+        if self.pop_buffered_line_ready() {
+            return self.decode_next_buffered();
+        }
+
+        let mut tmp = [0u8; 16384];
+        loop {
+            match self.stream.read(&mut tmp) {
+                Ok(0) => {
+                    self.broken = true;
+                    return Err("engine closed connection".to_string());
+                }
+                Ok(n) => {
+                    if self.oversized_discard {
+                        if let Some(pos) = tmp[..n].iter().position(|&b| b == b'\n') {
+                            self.oversized_discard = false;
+                            self.recv_buf.extend_from_slice(&tmp[pos + 1..n]);
+                            self.send(
+                                "fault",
+                                json!({
+                                    "code": error_code::FRAME_TOO_LARGE,
+                                    "message": format!("NDJSON line exceeds {BRAIN_MAX_LINE_BYTES} bytes"),
+                                    "recoverable": true
+                                }),
+                            )?;
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    self.recv_buf.extend_from_slice(&tmp[..n]);
+                    if tmp[..n].contains(&b'\n') {
+                        break;
+                    }
+                    if self.recv_buf.len() > BRAIN_MAX_LINE_BYTES {
+                        self.recv_buf.clear();
+                        self.oversized_discard = true;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.broken = true;
+                    return Err(format!("engine read error: {e}"));
+                }
+            }
+        }
+        self.decode_next_buffered()
+    }
+
+    fn pop_buffered_line_ready(&self) -> bool {
+        self.recv_buf.contains(&b'\n')
+    }
+
+    fn decode_next_buffered(&mut self) -> Result<Option<Envelope>, String> {
+        match self.pop_buffered_line() {
+            Some(Ok(bytes)) => {
                 let env = decode_envelope(&bytes, BRAIN_MAX_LINE_BYTES)
                     .map_err(|e| format!("protocol error: {e}"))?;
                 Ok(Some(env))
             }
-            Ok(Ok(None)) => Err("engine closed connection".to_string()),
-            Ok(Err(pe)) => {
+            Some(Err(pe)) => {
                 if pe.recoverable {
-                    let _ = self.send(
+                    self.send(
                         "fault",
                         json!({"code": pe.code, "message": pe.message, "recoverable": true}),
-                    );
+                    )?;
                     Ok(None)
                 } else {
+                    self.broken = true;
                     Err(pe.to_string())
                 }
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
-                Ok(None)
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => Ok(None),
-            Err(e) => Err(format!("engine read error: {e}")),
+            None => Ok(None),
         }
     }
 }
@@ -893,10 +1043,31 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
             && overlay.snapshot.pending_approval.is_none()
             && last_frame_sent.elapsed() >= FRAME_POLL_INTERVAL
         {
+            let mut broke = false;
             if let (Some(ref b), Some(ref mut eng)) = (backends.as_ref(), engine.as_mut()) {
-                if publish_frame(eng, b, args, &mut frame_seq, "poll").is_ok() {
-                    last_frame_sent = Instant::now();
+                match publish_frame(eng, b, args, &mut frame_seq, "poll") {
+                    Ok(()) => last_frame_sent = Instant::now(),
+                    Err(_) if eng.broken => broke = true,
+                    Err(_) => {}
                 }
+            }
+            if broke {
+                if let Some(ref mut b) = backends {
+                    b.input.release_all();
+                }
+                engine = None;
+                job_active = false;
+                expected_cursor = None;
+                overlay.set_reconnecting();
+                next_reconnect = Instant::now() + RECONNECT_INITIAL;
+                finish_waiter(
+                    &mut waiter,
+                    ControlReply::err(
+                        error_code::ENGINE_DISCONNECTED,
+                        "engine disconnected",
+                        Some(overlay.snapshot.to_value()),
+                    ),
+                );
             }
         }
 
@@ -911,17 +1082,31 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
             if sig != last_win_sig || count != last_win_count {
                 last_win_sig = sig;
                 last_win_count = count;
+                let mut broke = false;
                 if let (Some(ref b), Some(ref mut eng)) = (backends.as_ref(), engine.as_mut()) {
-                    let _ = eng.send(
-                        "host_status",
-                        json!({
-                            "held_keys": b.input.held_names(),
-                            "cursor": query_cursorpos().map(|(x, y)| json!({"x": x, "y": y})),
-                            "active_window": win,
-                            "window_count": count,
-                            "drive_permitted": args.allow_drive,
-                        }),
-                    );
+                    if eng
+                        .send(
+                            "host_status",
+                            json!({
+                                "held_keys": b.input.held_names(),
+                                "cursor": query_cursorpos().map(|(x, y)| json!({"x": x, "y": y})),
+                                "active_window": win,
+                                "window_count": count,
+                                "drive_permitted": args.allow_drive,
+                            }),
+                        )
+                        .is_err()
+                        && eng.broken
+                    {
+                        broke = true;
+                    }
+                }
+                if broke {
+                    engine = None;
+                    job_active = false;
+                    expected_cursor = None;
+                    overlay.set_reconnecting();
+                    next_reconnect = Instant::now() + RECONNECT_INITIAL;
                 }
             }
         }
@@ -1150,7 +1335,17 @@ fn handle_control_request(
             if replace_active && !overlay.snapshot.job_id.is_empty() {
                 overlay.record_replaced(overlay.snapshot.job_id.clone());
             }
-            let _ = publish_frame(eng, backends, args, frame_seq, "initial");
+            if let Err(err) = publish_frame(eng, backends, args, frame_seq, "initial") {
+                if eng.broken {
+                    *engine = None;
+                    overlay.set_reconnecting();
+                    let _ = send_control_reply(
+                        &client,
+                        &ControlReply::err(error_code::ENGINE_DISCONNECTED, err, None),
+                    );
+                    return false;
+                }
+            }
             *last_frame_sent = Instant::now();
             let source = req.source.unwrap_or_else(|| "cli".to_string());
             let chained = req.chained_from.unwrap_or(Value::Null);
@@ -1166,6 +1361,10 @@ fn handle_control_request(
                 )
                 .is_err()
             {
+                if eng.broken {
+                    *engine = None;
+                    overlay.set_reconnecting();
+                }
                 let _ = send_control_reply(
                     &client,
                     &ControlReply::err(error_code::ENGINE_DISCONNECTED, "send failed", None),
@@ -1257,7 +1456,11 @@ fn handle_engine_message(
             }
         }
         "request_frame" => {
-            let _ = publish_frame(eng, backends, args, frame_seq, "requested");
+            if let Err(err) = publish_frame(eng, backends, args, frame_seq, "requested") {
+                if eng.broken {
+                    return Err(err);
+                }
+            }
             *last_frame_sent = Instant::now();
         }
         "ink_update" => {
@@ -1453,5 +1656,140 @@ mod tests {
 
         let err2 = parse_args(["bin", "--stop", "--status"].map(String::from)).unwrap_err();
         assert!(err2.contains("exactly one"));
+    }
+
+    #[test]
+    fn engine_conn_handles_large_nonblocking_write_and_fragmented_read() {
+        use std::io::BufRead;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ensure_runtime_paths(Some(&tmp.path().join("rt"))).unwrap();
+        let listener = UnixListener::bind(&paths.brain_sock).unwrap();
+
+        let prompt_text = "ei, abra \"configurações\" — ação rápida, por favor!";
+        let jpeg_payload = vec![0xABu8; 270_000]; // > 360 KiB base64, spans multiple AF_UNIX buffers
+        let expected_b64_len = (jpeg_payload.len() / 3) * 4;
+
+        let peer = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut w = stream.try_clone().unwrap();
+            let mut r = BufReader::new(stream);
+
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let open: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(open["msg"], "open_session");
+
+            let ready = json!({
+                "v": 1,
+                "msg": "session_ready",
+                "id": "e_1",
+                "ts": 100,
+                "sid": "sess_big",
+                "body": {"session_id": "sess_big", "mode": "answer"},
+            });
+            let mut ready_wire = serde_json::to_vec(&ready).unwrap();
+            ready_wire.push(b'\n');
+            w.write_all(&ready_wire).unwrap();
+
+            // Delay briefly so the client's large non-blocking write hits WouldBlock / POLLOUT.
+            thread::sleep(Duration::from_millis(80));
+
+            line.clear();
+            let n1 = r.read_line(&mut line).unwrap();
+            assert!(n1 > 300_000);
+            let frame_env: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(frame_env["msg"], "screen_frame");
+            assert_eq!(
+                frame_env["body"]["data_b64"].as_str().unwrap().len(),
+                expected_b64_len
+            );
+
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let prompt_env: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(prompt_env["msg"], "user_prompt");
+            assert_eq!(prompt_env["body"]["text"], prompt_text);
+
+            // Send back a large fragmented message so try_recv() crosses WouldBlock mid-line.
+            let big_note = json!({
+                "v": 1,
+                "msg": "assistant_note",
+                "id": "e_2",
+                "ts": 101,
+                "sid": "sess_big",
+                "body": {"text": "x".repeat(90_000) + " — \"ok\", pronto!"},
+            });
+            let mut note_wire = serde_json::to_vec(&big_note).unwrap();
+            note_wire.push(b'\n');
+            for chunk in note_wire.chunks(7_000) {
+                w.write_all(chunk).unwrap();
+                w.flush().unwrap();
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let displays = make_displays(
+            StreamBounds {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: 1280.0,
+                height: 832.0,
+            },
+            true,
+        );
+        let mut eng = EngineConn::connect_and_handshake(
+            &paths,
+            "answer",
+            false,
+            "pt",
+            &displays,
+            &["answer_card"],
+            Duration::from_secs(3),
+        )
+        .unwrap();
+
+        let body = make_screen_frame_body(
+            1,
+            1,
+            1280,
+            832,
+            1280.0,
+            832.0,
+            1000,
+            "initial",
+            &jpeg_payload,
+            Some((10.0, 20.0)),
+        )
+        .unwrap();
+        eng.send("screen_frame", body).unwrap();
+        eng.send(
+            "user_prompt",
+            json!({
+                "text": prompt_text,
+                "source": "handsfree",
+                "replace_active": false,
+                "chained_from": null,
+            }),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_note = None;
+        while Instant::now() < deadline {
+            if let Some(env) = eng.try_recv().unwrap() {
+                got_note = Some(env);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let note = got_note.expect("timed out receiving fragmented assistant_note");
+        assert_eq!(note.msg, "assistant_note");
+        assert!(note.body["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(" — \"ok\", pronto!"));
+        peer.join().unwrap();
     }
 }

@@ -344,3 +344,129 @@ def test_brain_sock_replace_active_and_emergency_stop(tmp_path: Path) -> None:
             await server.close()
 
     asyncio.run(run())
+
+
+def test_large_screen_frame_and_accented_quoted_prompt_fragmented(tmp_path: Path) -> None:
+    """Ensure >250 KiB base64 screen_frame + accented/quoted prompt never fail JSON framing."""
+    from think_and_do.protocol import encode_message
+
+    seen_prompts: list[str] = []
+    seen_frames: list[int] = []
+
+    class CaptureProvider:
+        name = "fake:capture"
+        supports_images = True
+        coordinate_space = "norm1000"
+
+        async def stream_plan(self, req: Any):
+            seen_prompts.append(req.history[-1].text)
+            seen_frames.append(len(req.screenshots[0].jpeg))
+            yield 'done "ok"\n'
+
+    async def run() -> None:
+        cfg = load_config_from_mapping(
+            {"provider": "fake:capture", "safety": {"drive_allowed": False}},
+            env={},
+        )
+        server = BrainServer(
+            cfg,
+            runtime_dir=tmp_path / "rt",
+            provider_factory=lambda _c: CaptureProvider(),
+        )
+        await server.start()
+        try:
+            r, w = await asyncio.open_unix_connection(str(server.paths.brain_sock), limit=2**21)
+            await write_ndjson_line_async(
+                w,
+                build_envelope(
+                    "open_session",
+                    {
+                        "client_name": "frag-test",
+                        "mode": "answer",
+                        "drive_permitted": False,
+                        "confirmations": None,
+                        "capabilities": ["answer_card"],
+                        "displays": [
+                            {
+                                "id": 1,
+                                "origin_x": 0.0,
+                                "origin_y": 0.0,
+                                "logical_w": 1280.0,
+                                "logical_h": 832.0,
+                                "scale": 1.0,
+                            }
+                        ],
+                    },
+                    msg_id="f1",
+                    ts=1,
+                ),
+            )
+            ready = decode_envelope(
+                (await asyncio.wait_for(read_ndjson_line_async(r), timeout=5.0)) or b""
+            )
+            sid = ready.body["session_id"]
+
+            raw_jpeg = b"\xff\xd8\xff\xe0" + (b"\x42" * 240_000) + b"\xff\xd9"
+            b64 = base64.b64encode(raw_jpeg).decode("ascii")
+            assert len(b64) > 300_000
+            frame_wire = encode_message(
+                build_envelope(
+                    "screen_frame",
+                    {
+                        "seq": 1,
+                        "display_id": 1,
+                        "width": 1280,
+                        "height": 832,
+                        "logical_w": 1280.0,
+                        "logical_h": 832.0,
+                        "captured_ms": 1000,
+                        "reason": "initial",
+                        "mime": "image/jpeg",
+                        "data_b64": b64,
+                        "cursor": {"x": 10.0, "y": 20.0},
+                    },
+                    sid=sid,
+                    msg_id="f2",
+                    ts=2,
+                )
+            )
+            prompt_text = 'ei, abra "configurações" — ação rápida, por favor!'
+            prompt_wire = encode_message(
+                build_envelope(
+                    "user_prompt",
+                    {
+                        "text": prompt_text,
+                        "source": "handsfree",
+                        "replace_active": False,
+                        "chained_from": None,
+                    },
+                    sid=sid,
+                    msg_id="f3",
+                    ts=3,
+                )
+            )
+            combined = frame_wire + prompt_wire
+            # Write in 16 KiB chunks to simulate fragmented kernel socket delivery.
+            for off in range(0, len(combined), 16_384):
+                w.write(combined[off : off + 16_384])
+                await w.drain()
+                await asyncio.sleep(0.002)
+
+            got_done = False
+            for _ in range(10):
+                line = await asyncio.wait_for(read_ndjson_line_async(r), timeout=5.0)
+                assert line is not None
+                ev = decode_envelope(line)
+                assert ev.msg != "fault", f"unexpected fault: {ev.body}"
+                if ev.msg == "job_state" and ev.body["phase"] == "completed":
+                    got_done = True
+                    break
+            assert got_done
+            assert seen_frames == [len(raw_jpeg)]
+            assert prompt_text in seen_prompts[0]
+            w.close()
+            await w.wait_closed()
+        finally:
+            await server.close()
+
+    asyncio.run(run())
