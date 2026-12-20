@@ -263,7 +263,7 @@ class TestEnergyVAD:
         assert [k for k, _ in events] == ["start"]
         for _ in range(12):
             events.extend(vad.feed(_tone_pcm(30)))
-        for _ in range(45):
+        for _ in range(55):
             events.extend(vad.feed(_silence_pcm(30)))
         assert [k for k, _ in events] == ["start", "end"]
 
@@ -727,3 +727,63 @@ class TestAmbientSpeechProtection:
         )
         assert status == "active_bargein"
         assert sent == []
+
+    def test_energy_vad_does_not_cut_natural_10db_drop_mid_sentence(self):
+        import struct
+
+        loud = struct.pack("<" + "h" * 480, *([3276] * 480))  # ~ -20 dBFS
+        softer = struct.pack("<" + "h" * 480, *([1036] * 480))  # ~ -30 dBFS (-10 dB drop)
+        silence = b"\x00" * 960
+
+        vad = vf.EnergyVAD(rate=vf.HF_RATE, hangover_ms=1550)
+        assert vad.noise_escape_ms == 4500
+        assert vad.noise_escape_db == 14.0
+        assert vad.noise_steady_db == 4.0
+
+        events: list[str] = []
+        for _ in range(44):  # 1.32s loud
+            events.extend(k for k, _ in vad.feed(loud))
+        for _ in range(40):  # 1.20s 10 dB softer -> ~2.52s total
+            events.extend(k for k, _ in vad.feed(softer))
+        assert events == ["start"]
+        assert vad.active is True
+
+        for _ in range(60):  # 1.80s silence -> closes via hangover
+            events.extend(k for k, _ in vad.feed(silence))
+        assert events == ["start", "end"]
+
+    def test_dangling_clause_redo_wake_and_ui_target_phrases(self):
+        wake_words = ["hey do", "think and do", "think"]
+        assert (
+            vf.is_dangling_incomplete_clause("E procure um vídeo sobre.", wake_words=wake_words)
+            is True
+        )
+        assert (
+            vf.is_dangling_incomplete_clause(
+                "E procure um vídeo sobre Omarchy.", wake_words=wake_words
+            )
+            is False
+        )
+        assert vf.is_dangling_incomplete_clause("Hey Do.", wake_words=wake_words) is False
+        assert vf.is_dangling_incomplete_clause("para", wake_words=wake_words) is False
+
+        assert vf.match_wake_word("Redo.", wake_words) == (True, "")
+        assert vf.match_wake_word("Redo, abra o YouTube", wake_words) == (True, "abra o YouTube")
+        assert vf.match_wake_word("Do que você está falando?", wake_words) == (False, "")
+
+        assert vf.is_addressed_to_agent("Manovaba no YouTube.", wake_words=wake_words) is True
+        assert vf.is_addressed_to_agent("uma nova aba no YouTube", wake_words=wake_words) is True
+        assert (
+            vf.is_addressed_to_agent(
+                "amor, olha esse vídeo no youtube do campeonato de skate",
+                wake_words=wake_words,
+            )
+            is False
+        )
+        assert (
+            vf.is_addressed_to_agent(
+                "amor, olha essa manobra no campeonato de skate",
+                wake_words=wake_words,
+            )
+            is False
+        )

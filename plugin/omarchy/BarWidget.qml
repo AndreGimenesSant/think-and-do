@@ -48,12 +48,14 @@ BarWidget {
   property string inlineNotice: ""
   property bool inlineNoticeVisible: false
   property string lastNoticeSeen: ""
+  property bool expectsReply: false
+  property string lastPhase: ""
 
   readonly property bool hasActionableErrorCode: errorCode === "provider_quota_exceeded" || errorCode === "provider_auth_failed" || errorCode === "provider_missing_key" || errorCode === "provider_unconfigured" || errorCode === "provider_model_not_found"
   readonly property bool isBusy: agentState === "starting" || agentState === "listening" || agentState === "transcribing" || agentState === "thinking" || agentState === "acting" || agentState === "confirming"
   readonly property bool hasOverlayItems: (drawings && drawings.length > 0) || activeCursor !== null
   readonly property bool handsFreeActiveCue: handsFree && (handsFreeStatus === "followup" || handsFreeStatus === "hearing" || handsFreeStatus === "transcribing" || handsFreeNotice !== "")
-  readonly property bool showTopOrb: isBusy || inlineNoticeVisible || handsFree || queueCount > 0 || ((lastError !== "" || errorCode !== "") && daemonRunning)
+  readonly property bool showTopOrb: isBusy || expectsReply || inlineNoticeVisible || handsFree || queueCount > 0 || ((lastError !== "" || errorCode !== "") && daemonRunning)
 
   function tr(en, pt) {
     return root.uiLang === "pt" ? pt : en
@@ -330,7 +332,7 @@ BarWidget {
     interval: 9000
     repeat: false
     onTriggered: {
-      if (!root.isBusy) {
+      if (!root.isBusy && !root.expectsReply) {
         root.inlineNoticeVisible = false
       }
     }
@@ -387,6 +389,8 @@ BarWidget {
           root.labelText = s.label || ""
           root.lastRequest = s.last_request || ""
           root.lastSay = s.last_say || ""
+          root.expectsReply = !!s.expects_reply
+          root.lastPhase = String(s.last_phase || "")
           root.doneSummary = s.done_summary || ""
           root.answerCard = s.answer_card || ""
           root.lastError = s.last_error || ""
@@ -409,7 +413,12 @@ BarWidget {
           }
 
           var candidateNotice = root.lastSay !== "" ? root.lastSay : root.doneSummary
-          if (candidateNotice !== "" && candidateNotice !== root.lastNoticeSeen) {
+          if (root.expectsReply && candidateNotice !== "") {
+            root.lastNoticeSeen = candidateNotice
+            root.inlineNotice = candidateNotice
+            root.inlineNoticeVisible = true
+            noticeFadeTimer.stop()
+          } else if (candidateNotice !== "" && candidateNotice !== root.lastNoticeSeen) {
             root.lastNoticeSeen = candidateNotice
             root.inlineNotice = candidateNotice
             root.inlineNoticeVisible = true
@@ -1199,7 +1208,7 @@ BarWidget {
         radius: Style.space(18)
         color: Commons.Color.popups.background
         border.width: 1
-        border.color: root.modeAccent()
+        border.color: root.expectsReply ? "#f9e2af" : root.modeAccent()
         opacity: 0.96
 
         Row {
@@ -1207,15 +1216,33 @@ BarWidget {
           anchors.centerIn: parent
           spacing: Style.space(10)
 
-          Text {
-            width: Math.min(implicitWidth, Style.space(410))
-            textFormat: Text.PlainText
-            text: root.inlineNotice
-            color: Commons.Color.popups.text
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-            wrapMode: Text.WordWrap
-            horizontalAlignment: Text.AlignHCenter
+          Column {
+            spacing: Style.space(2)
+            anchors.verticalCenter: parent.verticalCenter
+
+            Text {
+              width: Math.min(implicitWidth, Style.space(410))
+              textFormat: Text.PlainText
+              text: root.inlineNotice
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              wrapMode: Text.WordWrap
+              horizontalAlignment: Text.AlignHCenter
+            }
+
+            Text {
+              visible: root.expectsReply
+              width: Math.min(implicitWidth, Style.space(410))
+              textFormat: Text.PlainText
+              text: root.tr("Reply by voice or text", "Responda falando ou digitando")
+              color: "#f9e2af"
+              opacity: 0.9
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+              horizontalAlignment: Text.AlignHCenter
+            }
           }
 
           Button {

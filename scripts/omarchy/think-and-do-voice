@@ -26,13 +26,15 @@ import time
 import tomllib
 import unicodedata
 import wave
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 PROTOCOL_VERSION = 1
 APP_DIR_NAME = "think-and-do"
 MAX_VOICE_SECONDS = 20  # Hard cap protecting low-RAM / fanless GPU hardware.
-DEFAULT_VOICE_PAUSE_MS = 1350
+DEFAULT_VOICE_PAUSE_MS = 1550
 VOICE_NOISE_ESCAPE_MS = 900
 VOICE_IDLE_TIMEOUT_S = 10.0
 VOICE_MIN_UTTERANCE_S = 0.25
@@ -40,7 +42,7 @@ QUEUE_MAX_ITEMS = 6
 QUEUE_SETTLE_S = 0.4
 LOG_MAX_BYTES = 1024 * 1024
 HF_MAX_UTTERANCE_S = 15.0
-HF_BUSY_HANGOVER_MS = 680
+HF_BUSY_HANGOVER_MS = 1300
 HF_QUESTION_REPLY_S = 15.0
 HF_BARE_WAKE_S = 12.0
 HF_DEFAULT_FOLLOWUP_S = 45.0
@@ -136,6 +138,9 @@ _WAKE_PHONETIC_ALIASES = {
         "ola du",
         "e ai do",
         "rei do",
+        "redo",
+        "re do",
+        "re du",
     ),
     "think and do": (
         "think and do",
@@ -149,10 +154,10 @@ _WAKE_PHONETIC_ALIASES = {
 }
 
 _HEY_DO_PREFIXES = frozenset(
-    {"hey", "hei", "hay", "ei", "ey", "eii", "oi", "ok", "okay", "rei", "he", "ai", "ae"}
+    {"hey", "hei", "hay", "ei", "ey", "eii", "oi", "ok", "okay", "rei", "re", "he", "ai", "ae"}
 )
 _HEY_DO_SUFFIXES = frozenset({"do", "du", "doo", "dou", "doe", "dough", "duh", "dew", "dhu", "dho"})
-_HEY_DO_JOINED = re.compile(r"(?:h?e[iy]|hay|rei|oi)-?d(?:o|u|oo|ou|oe)")
+_HEY_DO_JOINED = re.compile(r"(?:h?e[iy]|hay|re[iy]?|oi)-?d(?:o|u|oo|ou|oe)")
 
 _NOISE_TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
 _POLITE_TOKENS = frozenset({"hey", "ei", "oi", "please", "por", "favor", "plz"})
@@ -697,9 +702,9 @@ class EnergyVAD:
     min_db: float = -45.0
     start_ms: int = 90
     hangover_ms: int = 850
-    noise_escape_ms: int = 750
-    noise_escape_db: float = 10.0
-    noise_steady_db: float = 6.0
+    noise_escape_ms: int = 4500
+    noise_escape_db: float = 14.0
+    noise_steady_db: float = 4.0
     max_utterance_s: float = HF_MAX_UTTERANCE_S
     noise_db: float = -60.0
     _voiced_samples: int = 0
@@ -757,7 +762,7 @@ class EnergyVAD:
             and self._steady_samples * 1000 >= self.noise_escape_ms * self.rate
         )
         if escaped:
-            self.noise_db = max(self.noise_db, self._steady_hi)
+            self.noise_db = min(-34.0, max(self.noise_db, self._steady_hi))
 
         if (
             self._silent_samples * 1000 >= self.hangover_ms * self.rate
@@ -1096,6 +1101,92 @@ _UI_DEICTIC_WORDS = frozenset(
 
 _UI_DEICTIC_PHRASES = ("o que", "tela cheia")
 
+_UI_TARGET_PHRASES = (
+    "nova aba",
+    "outra aba",
+    "no youtube",
+    "no gmail",
+    "no navegador",
+    "no browser",
+    "no google",
+    "no github",
+    "no spotify",
+    "no reaper",
+    "na tela",
+    "na aba",
+    "na pagina",
+    "new tab",
+    "another tab",
+    "on youtube",
+    "in gmail",
+    "on screen",
+)
+
+_DANGLING_TAIL_WORDS = frozenset(
+    {
+        "sobre",
+        "de",
+        "do",
+        "da",
+        "dos",
+        "das",
+        "no",
+        "na",
+        "nos",
+        "nas",
+        "para",
+        "pra",
+        "pro",
+        "por",
+        "com",
+        "em",
+        "que",
+        "e",
+        "ou",
+        "um",
+        "uma",
+        "o",
+        "a",
+        "os",
+        "as",
+        "como",
+        "about",
+        "for",
+        "on",
+        "in",
+        "into",
+        "to",
+        "with",
+        "of",
+        "from",
+        "and",
+        "or",
+        "the",
+        "an",
+    }
+)
+
+
+def is_dangling_incomplete_clause(
+    text: str, *, wake_words: list[str] | None = None
+) -> bool:
+    """Return True when a transcript ends on a trailing preposition/conjunction."""
+    cleaned = clean_transcript(text)
+    if not cleaned:
+        return False
+    if (
+        is_stop_command(cleaned)
+        or is_clear_queue_command(cleaned)
+        or match_mode_switch(cleaned) is not None
+        or match_confirm_reply(cleaned) is not None
+    ):
+        return False
+    matched, rem = match_wake_word(cleaned, wake_words)
+    if matched and not rem:
+        return False
+    words = normalize_utterance(cleaned).split()
+    return len(words) >= 2 and words[-1] in _DANGLING_TAIL_WORDS
+
 
 def _contains_phrase(norm: str, phrase: str) -> bool:
     return bool(re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", norm))
@@ -1160,7 +1251,11 @@ def is_addressed_to_agent(
     has_deictic = bool(tokens & _UI_DEICTIC_WORDS) or any(
         _contains_phrase(norm, p) for p in _UI_DEICTIC_PHRASES
     )
-    return has_ui_noun and has_deictic
+    if has_ui_noun and has_deictic:
+        return True
+    if len(tokens & _UI_APP_NOUNS) >= 2:
+        return True
+    return any(_contains_phrase(norm, p) for p in _UI_TARGET_PHRASES)
 
 
 def build_chained_prompt(
@@ -2489,6 +2584,14 @@ def route_handsfree_transcript(
     return router.idle_status(now), (msg if ok else "")
 
 
+def _transcribe_pcm_file(wav_path: Path, pcm: bytes) -> tuple[str | None, str | None]:
+    try:
+        _write_pcm_wav(wav_path, pcm, HF_RATE)
+        return transcribe_wav(wav_path)
+    finally:
+        wav_path.unlink(missing_ok=True)
+
+
 def run_handsfree_loop() -> int:
     _write_pid_0600(HF_PID_PATH, os.getpid())
     settings = load_handsfree_settings()
@@ -2531,12 +2634,19 @@ def run_handsfree_loop() -> int:
     )
     pcm_buf = bytearray()
     router = HandsFreeRouterState()
+    # Strictly 1 STT worker to protect low-RAM / fanless M3 GPU while never draining live mic PCM.
+    executor = ThreadPoolExecutor(max_workers=1)
+    pending_segments: deque[tuple[bytes, bool, float]] = deque(maxlen=4)
+    in_flight: tuple[Future[tuple[str | None, str | None]], bool, float, Path] | None = None
+    stt_seq = 0
+    held_prefix: tuple[str, bool, float, bool] | None = None
     last_transcribe_t = 0.0
     spoke_during_task = False
     notice = ""
     notice_ts = 0.0
     last_state_write = 0.0
     offline_since = 0.0
+    active_wavs: set[Path] = set()
 
     def publish(status: str, *, force: bool = False) -> None:
         nonlocal last_state_write, notice, notice_ts
@@ -2556,6 +2666,35 @@ def run_handsfree_loop() -> int:
             notice=notice,
             notice_ts=notice_ts,
         )
+
+    def submit_next_segment() -> None:
+        nonlocal in_flight, stt_seq, last_transcribe_t
+        if in_flight is not None or not pending_segments:
+            return
+        seg_pcm, seg_midtask, seg_dur = pending_segments.popleft()
+        stt_seq += 1
+        wav_path = HF_WAV_PATH.with_name(f"hf_{stt_seq}.wav")
+        active_wavs.add(wav_path)
+        last_transcribe_t = time.monotonic()
+        fut = executor.submit(_transcribe_pcm_file, wav_path, seg_pcm)
+        in_flight = (fut, seg_midtask, seg_dur, wav_path)
+        publish("transcribing", force=True)
+
+    def dispatch_text(text_to_route: str, seg_midtask: bool, seg_dur: float) -> None:
+        nonlocal notice, notice_ts
+        live_daemon = read_json(DAEMON_STATE_PATH)
+        next_status, msg = route_handsfree_transcript(
+            router,
+            text_to_route,
+            live_daemon,
+            was_midtask=seg_midtask,
+            now=time.monotonic(),
+            settings=settings,
+            dur_s=seg_dur,
+        )
+        if msg:
+            notice, notice_ts = msg, time.time()
+        publish(next_status, force=True)
 
     publish("standby", force=True)
 
@@ -2580,95 +2719,116 @@ def run_handsfree_loop() -> int:
                 spoke_during_task = True
             router.observe_daemon(daemon, now, float(settings["followup_s"]))
 
+            # 1. Drain completed STT future in FIFO order without touching live microphone audio.
+            if in_flight is not None and in_flight[0].done():
+                fut, seg_midtask, seg_dur, wav_path = in_flight
+                in_flight = None
+                active_wavs.discard(wav_path)
+                wav_path.unlink(missing_ok=True)
+                try:
+                    text, _err = fut.result()
+                except Exception:
+                    text = None
+                submit_next_segment()
+
+                cleaned = clean_transcript(text or "")
+                if cleaned:
+                    already_merged = False
+                    if held_prefix is not None:
+                        h_text, h_mid, _h_dl, _h_merged = held_prefix
+                        cleaned = f"{h_text} {cleaned}"
+                        seg_midtask = h_mid or seg_midtask
+                        held_prefix = None
+                        already_merged = True
+
+                    matched, rem = match_wake_word(cleaned, settings["wake_words"])
+                    has_more = vad.active or bool(pending_segments) or (in_flight is not None)
+                    should_hold = (
+                        not already_merged
+                        and is_dangling_incomplete_clause(
+                            cleaned, wake_words=settings["wake_words"]
+                        )
+                    ) or (matched and not rem and has_more)
+                    if should_hold:
+                        held_prefix = (
+                            cleaned.rstrip(".!? "),
+                            seg_midtask,
+                            time.monotonic() + 2.2,
+                            already_merged,
+                        )
+                    else:
+                        dispatch_text(cleaned, seg_midtask, seg_dur)
+
+            # 2. Flush any held prefix once its coalesce window expires with no incoming speech.
+            if (
+                held_prefix is not None
+                and time.monotonic() >= held_prefix[2]
+                and not vad.active
+                and not pending_segments
+                and in_flight is None
+            ):
+                h_text, h_mid, _h_dl, _h_merged = held_prefix
+                held_prefix = None
+                dispatch_text(h_text, h_mid, 0.0)
+
             if current_recorder_pid() is not None:
                 vad.reset()
                 pcm_buf.clear()
                 time.sleep(0.15)
                 continue
 
-            ready, _, _ = select.select([fd], [], [], 0.2)
-            if not ready:
-                status = "active_bargein" if busy else router.idle_status(now)
-                publish(status)
-                continue
+            # 3. Continuously read live microphone PCM even while STT runs on the worker thread.
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if ready:
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    chunk = b""
+                else:
+                    if not chunk:
+                        break
+                if chunk:
+                    pcm_buf.extend(chunk)
+                    while len(pcm_buf) >= HF_CHUNK_BYTES:
+                        frame = bytes(pcm_buf[:HF_CHUNK_BYTES])
+                        del pcm_buf[:HF_CHUNK_BYTES]
+                        for kind, audio_pcm in vad.feed(frame):
+                            if kind == "start":
+                                spoke_during_task = busy
+                                publish("hearing", force=True)
+                            elif kind == "end":
+                                was_midtask = spoke_during_task or busy
+                                spoke_during_task = False
+                                dur_s = len(audio_pcm) / 2.0 / HF_RATE
+                                if (
+                                    dur_s < HF_MIN_UTTERANCE_S
+                                    or (
+                                        in_flight is None
+                                        and (time.monotonic() - last_transcribe_t)
+                                        < HF_TRANSCRIBE_COOLDOWN_S
+                                    )
+                                ):
+                                    continue
+                                pending_segments.append((audio_pcm, was_midtask, dur_s))
+                                submit_next_segment()
 
-            try:
-                chunk = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                break
-            pcm_buf.extend(chunk)
-
-            while len(pcm_buf) >= HF_CHUNK_BYTES:
-                frame = bytes(pcm_buf[:HF_CHUNK_BYTES])
-                del pcm_buf[:HF_CHUNK_BYTES]
-                for kind, audio_pcm in vad.feed(frame):
-                    if kind == "start":
-                        spoke_during_task = busy
-                        publish("hearing", force=True)
-                    elif kind == "end":
-                        was_midtask = spoke_during_task or busy
-                        spoke_during_task = False
-                        dur_s = len(audio_pcm) / 2.0 / HF_RATE
-                        base = (
-                            "active_bargein" if busy else router.idle_status(time.monotonic())
-                        )
-                        if (
-                            dur_s < HF_MIN_UTTERANCE_S
-                            or (time.monotonic() - last_transcribe_t) < HF_TRANSCRIBE_COOLDOWN_S
-                        ):
-                            publish(base, force=True)
-                            continue
-
-                        publish("transcribing", force=True)
-                        last_transcribe_t = time.monotonic()
-                        try:
-                            _write_pcm_wav(HF_WAV_PATH, audio_pcm, HF_RATE)
-                            text, _err = transcribe_wav(HF_WAV_PATH)
-                        finally:
-                            HF_WAV_PATH.unlink(missing_ok=True)
-                        pcm_buf.clear()
-                        while True:
-                            r_drain, _, _ = select.select([fd], [], [], 0)
-                            if not r_drain:
-                                break
-                            try:
-                                if not os.read(fd, 8192):
-                                    break
-                            except BlockingIOError:
-                                break
-                        vad.reset()
-
-                        cleaned = clean_transcript(text or "")
-                        if not cleaned:
-                            publish(base, force=True)
-                            continue
-
-                        live_daemon = read_json(DAEMON_STATE_PATH)
-                        next_status, msg = route_handsfree_transcript(
-                            router,
-                            cleaned,
-                            live_daemon,
-                            was_midtask=was_midtask,
-                            now=time.monotonic(),
-                            settings=settings,
-                            dur_s=dur_s,
-                        )
-                        if msg:
-                            notice, notice_ts = msg, time.time()
-                        publish(next_status, force=True)
-
-            if not vad.active:
+            if in_flight is not None:
+                publish("transcribing")
+            elif vad.active:
+                publish("hearing")
+            else:
                 status = "active_bargein" if busy else router.idle_status(time.monotonic())
                 publish(status)
     finally:
+        executor.shutdown(wait=False, cancel_futures=True)
         if rec.poll() is None:
             rec.terminate()
             try:
                 rec.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
                 rec.kill()
+        for wav_path in list(active_wavs):
+            wav_path.unlink(missing_ok=True)
         HF_WAV_PATH.unlink(missing_ok=True)
         if _read_live_pid(HF_PID_PATH) == os.getpid():
             HF_PID_PATH.unlink(missing_ok=True)
@@ -2745,6 +2905,8 @@ def combined_state() -> dict:
         "label": daemon.get("label", "") if running else "",
         "last_request": daemon.get("last_request", "") or voice.get("text", ""),
         "last_say": daemon.get("last_say", "") if running else "",
+        "expects_reply": bool(daemon.get("expects_reply", False)) if running else False,
+        "last_phase": daemon.get("last_phase", "") if running else "",
         "last_error": voice_error or (daemon.get("last_error", "") if running else ""),
         "error_code": daemon.get("error_code", "") if running else "",
         "steps_total": int(daemon.get("steps_total", 0)) if running else 0,

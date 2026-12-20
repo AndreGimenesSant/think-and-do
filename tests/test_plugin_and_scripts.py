@@ -129,6 +129,12 @@ def test_qml_plaintext_3mode_approve_and_theme_invariants():
         "Commons.Color.popups.background",
         "Commons.Color.popups.border",
         "Commons.Color.popups.text",
+        "expectsReply",
+        "s.expects_reply",
+        "s.last_phase",
+        "Reply by voice or text",
+        "Responda falando ou digitando",
+        "#f9e2af",
     ):
         assert token in qml
 
