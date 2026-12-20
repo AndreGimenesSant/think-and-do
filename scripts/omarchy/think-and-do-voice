@@ -102,6 +102,7 @@ HF_STATE_PATH = RUNTIME_DIR / "handsfree.json"
 HF_PID_PATH = RUNTIME_DIR / "handsfree.pid"
 HF_WAV_PATH = RUNTIME_DIR / "hf-utt.wav"
 DAEMON_LOCK_PATH = RUNTIME_DIR / "host.lock"
+DAEMON_PID_PATH = RUNTIME_DIR / "host.pid"
 LOGS_DIR = RUNTIME_DIR / "logs"
 VOICE_LOG_PATH = LOGS_DIR / "voice.log"
 QUEUE_LOG_PATH = LOGS_DIR / "queue.log"
@@ -1258,6 +1259,115 @@ def current_handsfree_pid() -> int | None:
     return _read_live_pid(HF_PID_PATH)
 
 
+def _is_daemon_cmdline(pid: int) -> bool:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+    if not parts:
+        return False
+    exe_name = Path(parts[0]).name
+    return exe_name == "think-and-do-linux" and "--daemon" in parts[1:]
+
+
+def daemon_pids() -> list[int]:
+    """Return live UID-owned `think-and-do-linux --daemon` PIDs."""
+    found: set[int] = set()
+    try:
+        pid_txt = DAEMON_PID_PATH.read_text(encoding="utf-8").strip()
+        pid = int(pid_txt)
+        if pid_alive(pid) and _is_daemon_cmdline(pid):
+            found.add(pid)
+        else:
+            DAEMON_PID_PATH.unlink(missing_ok=True)
+    except Exception:
+        with contextlib.suppress(OSError):
+            DAEMON_PID_PATH.unlink(missing_ok=True)
+
+    my_uid = os.getuid()
+    with contextlib.suppress(OSError):
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in found:
+                continue
+            try:
+                if entry.stat().st_uid != my_uid:
+                    continue
+            except OSError:
+                continue
+            if _is_daemon_cmdline(pid):
+                found.add(pid)
+    return sorted(found)
+
+
+def daemon_pid_alive() -> int | None:
+    pids = daemon_pids()
+    return pids[0] if pids else None
+
+
+def build_daemon_env() -> dict[str, str]:
+    """Ensure Wayland, Hyprland, and D-Bus session vars are present when spawned from the shell."""
+    env = os.environ.copy()
+    xdg = env.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        xdg_path = Path(xdg)
+        if not env.get("DBUS_SESSION_BUS_ADDRESS", "").strip():
+            bus = xdg_path / "bus"
+            if bus.exists():
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+        if not env.get("WAYLAND_DISPLAY", "").strip():
+            with contextlib.suppress(OSError):
+                for entry in sorted(xdg_path.iterdir()):
+                    if (
+                        entry.name.startswith("wayland-")
+                        and not entry.name.endswith(".lock")
+                        and entry.is_socket()
+                    ):
+                        env["WAYLAND_DISPLAY"] = entry.name
+                        break
+        if not env.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip():
+            hypr_dir = xdg_path / "hypr"
+            with contextlib.suppress(OSError):
+                if hypr_dir.is_dir():
+                    candidates = sorted(
+                        (
+                            p
+                            for p in hypr_dir.iterdir()
+                            if p.is_dir() and (p / ".socket.sock").exists()
+                        ),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if candidates:
+                        env["HYPRLAND_INSTANCE_SIGNATURE"] = candidates[0].name
+    if not env.get("XDG_CURRENT_DESKTOP", "").strip() and env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        env["XDG_CURRENT_DESKTOP"] = "Hyprland"
+    return env
+
+
+def _read_last_daemon_error() -> str:
+    desk = read_json(DAEMON_STATE_PATH)
+    err = str(desk.get("last_error") or "").strip()
+    if err:
+        return err[:160]
+    try:
+        lines = [
+            ln.strip()
+            for ln in DAEMON_LOG_PATH.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if ln.strip()
+        ]
+        if lines:
+            if lines[0].startswith(("stop_shortcut_", "pipewire_", "portal_")):
+                return lines[0][:160]
+            return lines[-1][:160]
+    except OSError:
+        pass
+    return _tr("Host daemon exited during startup", "O daemon encerrou durante a inicialização")
+
+
 def daemon_reachable() -> bool:
     reply = control_call({"op": "status"}, timeout_s=0.35)
     return bool(reply and reply.get("ok"))
@@ -1267,6 +1377,15 @@ def start_daemon() -> bool:
     ensure_runtime_dirs()
     if daemon_reachable():
         return True
+    if daemon_pid_alive() is not None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if daemon_reachable():
+                return True
+            if daemon_pid_alive() is None:
+                break
+            time.sleep(0.15)
+        return daemon_pid_alive() is not None
     lock_fd = os.open(
         DAEMON_LOCK_PATH, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600
     )
@@ -1275,14 +1394,16 @@ def start_daemon() -> bool:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         lock_f.close()
-        deadline = time.monotonic() + 45.0
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if daemon_reachable():
                 return True
-            time.sleep(0.25)
+            if daemon_pid_alive() is None:
+                return False
+            time.sleep(0.15)
         return False
     try:
-        if daemon_reachable():
+        if daemon_reachable() or daemon_pid_alive() is not None:
             return True
         subprocess.run(
             ["systemctl", "--user", "start", "think-and-do-brain.service"],
@@ -1296,27 +1417,36 @@ def start_daemon() -> bool:
             text=_tr("Select your display...", "Selecione seu monitor..."),
         )
         log_f = _rotate_and_open_log(DAEMON_LOG_PATH)
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [THINK_AND_DO_BIN, "--daemon", "--mode", "drive", "--allow-drive"],
             stdin=subprocess.DEVNULL,
             stdout=log_f,
             stderr=log_f,
+            env=build_daemon_env(),
             start_new_session=True,
             close_fds=True,
         )
         log_f.close()
-        deadline = time.monotonic() + 45.0
+        _write_pid_0600(DAEMON_PID_PATH, proc.pid)
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if daemon_reachable():
+                # control.sock is live immediately even while ScreenCast picker waits.
                 set_voice_state("idle", recording=False)
                 return True
-            time.sleep(0.25)
+            if proc.poll() is not None:
+                DAEMON_PID_PATH.unlink(missing_ok=True)
+                set_voice_state("idle", recording=False, error=_read_last_daemon_error())
+                return False
+            time.sleep(0.15)
+        _terminate_pid(proc.pid, process_group=True)
+        DAEMON_PID_PATH.unlink(missing_ok=True)
         set_voice_state(
             "idle",
             recording=False,
             error=_tr(
-                "Timed out waiting for display picker",
-                "Tempo esgotado aguardando o seletor de tela",
+                "Timed out waiting for host control socket",
+                "Tempo esgotado aguardando o daemon iniciar",
             ),
         )
         return False
@@ -1330,7 +1460,13 @@ def stop_daemon() -> None:
     clear_queue()
     stop_queue_watcher()
     if daemon_reachable():
-        control_call({"op": "shutdown"}, timeout_s=5.0)
+        control_call({"op": "shutdown"}, timeout_s=3.0)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and daemon_pids():
+        time.sleep(0.1)
+    for pid in daemon_pids():
+        _terminate_pid(pid, process_group=False)
+    DAEMON_PID_PATH.unlink(missing_ok=True)
     set_voice_state("idle", recording=False)
 
 
@@ -1405,12 +1541,16 @@ def send_or_steer(
         }
         return True, labels[new_mode]
 
-    # 4. Ensure host daemon is online.
+    # 4. Ensure host daemon is online (and display selection completed).
     if not running:
+        if daemon_pid_alive() is not None:
+            return False, _tr("Select your display first", "Selecione seu monitor primeiro")
         if not start_daemon():
             return False, _tr("Could not start daemon", "Não foi possível iniciar o daemon")
         daemon = read_json(DAEMON_STATE_PATH)
         d_state = daemon.get("state", "idle")
+    if d_state == "starting":
+        return False, _tr("Select your display first", "Selecione seu monitor primeiro")
 
     # 5. Mid-task routing: FIFO continuation queue vs atomic `replace_active` steering.
     payload_text = cleaned
@@ -2109,7 +2249,9 @@ def run_handsfree_loop() -> int:
 # Combined State for Omarchy Bar Widget
 # ---------------------------------------------------------------------------
 def combined_state() -> dict:
-    running = daemon_reachable()
+    reachable = daemon_reachable()
+    proc_alive = daemon_pid_alive() is not None
+    running = reachable or proc_alive
     daemon = read_json(DAEMON_STATE_PATH) if running else {}
     voice = read_json(VOICE_STATE_PATH)
     rec_alive = current_recorder_pid() is not None
@@ -2118,6 +2260,8 @@ def combined_state() -> dict:
 
     voice_phase = voice.get("phase", "idle")
     if voice_phase in ("listening", "transcribing") and not rec_alive:
+        voice_phase = "idle"
+    if voice_phase == "starting" and not running:
         voice_phase = "idle"
     is_recording = rec_alive and voice_phase == "listening"
     is_speaking = is_recording and bool(voice.get("speaking", False))
@@ -2130,8 +2274,16 @@ def combined_state() -> dict:
     if hf_notice and (time.time() - float(hf.get("notice_ts", 0))) > 4.5:
         hf_notice = ""
 
-    daemon_state = daemon.get("state", "offline") if running else "offline"
-    if voice_phase in ("starting", "listening", "transcribing"):
+    if reachable:
+        daemon_state = daemon.get("state", "offline") or "idle"
+    elif proc_alive:
+        daemon_state = "starting"
+    else:
+        daemon_state = "offline"
+
+    if daemon_state == "starting":
+        effective = "starting"
+    elif voice_phase in ("starting", "listening", "transcribing"):
         effective = voice_phase
     elif daemon_state in ("thinking", "acting", "confirming"):
         effective = daemon_state
@@ -2211,7 +2363,7 @@ def main() -> int:
         stop_daemon()
         return 0
     if cmd == "daemon-toggle":
-        if daemon_reachable():
+        if daemon_reachable() or daemon_pid_alive() is not None:
             stop_daemon()
             return 0
         return 0 if start_daemon() else 1

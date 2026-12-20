@@ -143,6 +143,21 @@ pub fn parse_clients_count(raw: &str) -> Option<usize> {
     Some(val.as_array()?.len())
 }
 
+/// Read `~/.config/hypr/bindings.lua` (respecting `$XDG_CONFIG_HOME`) for Lua global bind verification.
+pub fn query_bindings_lua() -> Option<String> {
+    let path = if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            PathBuf::from(trimmed).join("hypr").join("bindings.lua")
+        } else {
+            PathBuf::from(env::var("HOME").ok()?).join(".config").join("hypr").join("bindings.lua")
+        }
+    } else {
+        PathBuf::from(env::var("HOME").ok()?).join(".config").join("hypr").join("bindings.lua")
+    };
+    std::fs::read_to_string(path).ok()
+}
+
 /// Block parser verifying a real `global` dispatcher bind targets `<app_id>:<shortcut_id>`.
 pub fn has_global_stop_bind(binds_output: &str, app_id: &str, shortcut_id: &str) -> bool {
     let target = format!("{app_id}:{shortcut_id}");
@@ -170,6 +185,168 @@ pub fn has_global_stop_bind(binds_output: &str, app_id: &str, shortcut_id: &str)
         }
     }
     in_global && arg_matched
+}
+
+/// Verify an Omarchy Hyprland Lua global bind (`HL.Dispatcher(global)` with an opaque numeric arg)
+/// by pairing the loaded `hyprctl binds` entry against the uncommented `bindings.lua` declaration.
+pub fn has_lua_global_stop_bind(
+    binds_output: &str,
+    bindings_lua: &str,
+    app_id: &str,
+    shortcut_id: &str,
+) -> bool {
+    let target = format!("{app_id}:{shortcut_id}");
+    let Some((lua_desc, lua_key)) = find_lua_global_bind_spec(bindings_lua, &target) else {
+        return false;
+    };
+
+    let mut in_global = false;
+    let mut has_arg = false;
+    let mut desc = String::new();
+    let mut key_name = String::new();
+
+    let block_matches = |in_g: bool, arg_ok: bool, d: &str, k: &str| -> bool {
+        if !in_g || !arg_ok {
+            return false;
+        }
+        if let Some(ref expected_desc) = lua_desc {
+            if d.trim().eq_ignore_ascii_case(expected_desc.trim()) {
+                return true;
+            }
+        }
+        if let Some(ref expected_key) = lua_key {
+            if k.trim().eq_ignore_ascii_case(expected_key.trim()) {
+                return true;
+            }
+        }
+        false
+    };
+
+    for raw_line in binds_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line == "bind" || line.starts_with("bind ") || line.starts_with("bindd") {
+            if block_matches(in_global, has_arg, &desc, &key_name) {
+                return true;
+            }
+            in_global = false;
+            has_arg = false;
+            desc.clear();
+            key_name.clear();
+            continue;
+        }
+        if let Some((key, val)) = line.split_once(':') {
+            let k = key.trim().to_ascii_lowercase();
+            let v = val.trim();
+            match k.as_str() {
+                "dispatcher" => {
+                    if v.eq_ignore_ascii_case("global")
+                        || v.eq_ignore_ascii_case("hl.dispatcher(global)")
+                    {
+                        in_global = true;
+                    }
+                }
+                "arg" => {
+                    if !v.is_empty() {
+                        has_arg = true;
+                    }
+                }
+                "description" => desc = v.to_string(),
+                "key" => key_name = v.to_string(),
+                _ => {}
+            }
+        }
+    }
+    block_matches(in_global, has_arg, &desc, &key_name)
+}
+
+fn find_lua_global_bind_spec(bindings_lua: &str, target: &str) -> Option<(Option<String>, Option<String>)> {
+    let double_needle = format!("\"{target}\"");
+    let single_needle = format!("'{target}'");
+    for raw_line in bindings_lua.lines() {
+        let line = strip_lua_line_comment(raw_line).trim();
+        if line.is_empty() || !line.contains("global") {
+            continue;
+        }
+        if !line.contains(&double_needle) && !line.contains(&single_needle) {
+            continue;
+        }
+        if !line.contains("hl.dsp.global") {
+            continue;
+        }
+        let desc = extract_lua_description(line);
+        let key = extract_lua_bind_key(line);
+        if desc.is_some() || key.is_some() {
+            return Some((desc, key));
+        }
+    }
+    None
+}
+
+fn strip_lua_line_comment(line: &str) -> &str {
+    let mut in_quote: Option<char> = None;
+    let mut prev_escape = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = in_quote {
+            if prev_escape {
+                prev_escape = false;
+            } else if ch == '\\' {
+                prev_escape = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == '-' {
+            if let Some(&(_, '-')) = chars.peek() {
+                return &line[..idx];
+            }
+        }
+    }
+    line
+}
+
+fn extract_lua_description(line: &str) -> Option<String> {
+    let pos = line.find("description")?;
+    let rest = line[pos + "description".len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    extract_quoted_string(rest)
+}
+
+fn extract_lua_bind_key(line: &str) -> Option<String> {
+    let pos = line.find("hl.bind")?;
+    let rest = line[pos + "hl.bind".len()..].trim_start();
+    let rest = rest.strip_prefix('(')?.trim_start();
+    let chord = extract_quoted_string(rest)?;
+    let last = chord.split('+').last()?.trim();
+    if last.is_empty() {
+        None
+    } else {
+        Some(last.to_string())
+    }
+}
+
+fn extract_quoted_string(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    let quote = chars.next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in chars {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
 /// Check physical mouse-move takeover using Euclidean squared distance (`>= threshold²`).
@@ -237,6 +414,54 @@ bind
             sample,
             "io.thinkanddo.app",
             "other-shortcut"
+        ));
+    }
+
+    #[test]
+    fn lua_global_stop_bind_matches_omarchy_hyprctl_output() {
+        let binds = "\
+bind
+\tflags: 
+\tmodmask: 65
+\tkey: A
+\tdescription: Apps
+\tdispatcher: HL.Dispatcher(global)
+\targ: 364
+
+bind
+\tflags: 
+\tmodmask: 65
+\tkey: Escape
+\tdescription: Stop Think and Do
+\tdispatcher: HL.Dispatcher(global)
+\targ: 372
+";
+        let lua = r#"
+hl.bind("SUPER + SHIFT + Escape", hl.dsp.global("io.thinkanddo.app:think-and-do-stop"), { description = "Stop Think and Do" })
+"#;
+        assert!(has_lua_global_stop_bind(
+            binds,
+            lua,
+            "io.thinkanddo.app",
+            "think-and-do-stop"
+        ));
+        assert!(!has_lua_global_stop_bind(
+            binds,
+            "-- hl.bind(\"SUPER + SHIFT + Escape\", hl.dsp.global(\"io.thinkanddo.app:think-and-do-stop\"), { description = \"Stop Think and Do\" })\n",
+            "io.thinkanddo.app",
+            "think-and-do-stop"
+        ));
+        assert!(!has_lua_global_stop_bind(
+            binds,
+            r#"hl.bind("SUPER + SHIFT + Escape", hl.dsp.global("other.app:stop"), { description = "Stop Think and Do" })"#,
+            "io.thinkanddo.app",
+            "think-and-do-stop"
+        ));
+        assert!(!has_lua_global_stop_bind(
+            "bind\n\tkey: A\n\tdescription: Apps\n\tdispatcher: HL.Dispatcher(global)\n\targ: 364\n",
+            lua,
+            "io.thinkanddo.app",
+            "think-and-do-stop"
         ));
     }
 }

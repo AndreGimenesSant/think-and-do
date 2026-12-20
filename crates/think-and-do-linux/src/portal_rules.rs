@@ -1,7 +1,7 @@
 //! Pure, headless-testable portal path escaping, response parsing, stream bounds,
 //! and emergency-stop trigger verification rules.
 
-use crate::hyprland::has_global_stop_bind;
+use crate::hyprland::{has_global_stop_bind, has_lua_global_stop_bind};
 use crate::protocol::error_code;
 use std::time::Duration;
 
@@ -96,10 +96,30 @@ pub fn hyprland_bind_hint(app_id: &str, shortcut_id: &str) -> String {
 }
 
 /// Fail-closed emergency-stop verification across standard portals and Hyprland.
+#[cfg(test)]
 pub fn verify_stop_trigger(
     trigger_description: &str,
     is_hyprland: bool,
     hyprctl_binds_output: Option<&str>,
+    app_id: &str,
+    shortcut_id: &str,
+) -> Result<(), String> {
+    verify_stop_trigger_with_lua(
+        trigger_description,
+        is_hyprland,
+        hyprctl_binds_output,
+        None,
+        app_id,
+        shortcut_id,
+    )
+}
+
+/// Fail-closed emergency-stop verification supporting both classic Hyprland binds and Omarchy Lua binds.
+pub fn verify_stop_trigger_with_lua(
+    trigger_description: &str,
+    is_hyprland: bool,
+    hyprctl_binds_output: Option<&str>,
+    bindings_lua: Option<&str>,
     app_id: &str,
     shortcut_id: &str,
 ) -> Result<(), String> {
@@ -110,6 +130,11 @@ pub fn verify_stop_trigger(
         if let Some(binds) = hyprctl_binds_output {
             if has_global_stop_bind(binds, app_id, shortcut_id) {
                 return Ok(());
+            }
+            if let Some(lua) = bindings_lua {
+                if has_lua_global_stop_bind(binds, lua, app_id, shortcut_id) {
+                    return Ok(());
+                }
             }
         }
         return Err(format!(
@@ -167,5 +192,16 @@ mod tests {
         assert!(verify_stop_trigger("", true, Some(good_binds), DEFAULT_APP_ID, STOP_SHORTCUT_ID).is_ok());
         let bad_binds = "bind\n\tdispatcher: global\n\targ: other.app:stop\n";
         assert!(verify_stop_trigger("", true, Some(bad_binds), DEFAULT_APP_ID, STOP_SHORTCUT_ID).is_err());
+        let lua_binds = "bind\n\tkey: Escape\n\tdescription: Stop Think and Do\n\tdispatcher: HL.Dispatcher(global)\n\targ: 372\n";
+        let lua_cfg = r#"hl.bind("SUPER + SHIFT + Escape", hl.dsp.global("io.thinkanddo.app:think-and-do-stop"), { description = "Stop Think and Do" })"#;
+        assert!(verify_stop_trigger_with_lua(
+            "",
+            true,
+            Some(lua_binds),
+            Some(lua_cfg),
+            DEFAULT_APP_ID,
+            STOP_SHORTCUT_ID
+        )
+        .is_ok());
     }
 }

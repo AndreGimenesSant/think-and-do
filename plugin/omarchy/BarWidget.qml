@@ -98,7 +98,11 @@ BarWidget {
     if (root.recording) {
       cancelVoice()
     }
-    Quickshell.execDetached([homeBin("think-and-do-linux"), "--stop"])
+    if (root.agentState === "starting") {
+      Quickshell.execDetached([homeBin("think-and-do-voice"), "daemon-stop"])
+    } else {
+      Quickshell.execDetached([homeBin("think-and-do-linux"), "--stop"])
+    }
     quickPoll.restart()
   }
 

@@ -272,24 +272,32 @@ impl KeymapState {
             s.push_str(&format!("  <{name}> = {};\n", ev + XKB_OFFSET));
         }
         for slot in &self.slots {
-            s.push_str(&format!("  <DYN{}> = {};\n", slot.evdev, slot.evdev + XKB_OFFSET));
+            // X11/xkbcomp keycode names are strictly limited to 4 characters (`XkbKeyNameLength`).
+            s.push_str(&format!("  <D{:03}> = {};\n", slot.evdev, slot.evdev + XKB_OFFSET));
         }
         s.push_str("};\n");
 
-        s.push_str("xkb_types \"complete\" {\n");
-        s.push_str("  virtual_modifiers NumLock,Alt,LevelThree,Super;\n");
-        s.push_str("  type \"ONE_LEVEL\" { modifiers = none; level_name[Level1] = \"Any\"; };\n");
+        s.push_str("xkb_types \"thinkanddo\" {\n");
         s.push_str(
-            "  type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; \
+            "  type \"ONE_LEVEL\" { modifiers = none; map[None] = Level1; \
+             level_name[Level1] = \"Any\"; };\n",
+        );
+        s.push_str(
+            "  type \"TWO_LEVEL\" { modifiers = Shift; map[None] = Level1; map[Shift] = Level2; \
              level_name[Level1] = \"Base\"; level_name[Level2] = \"Shift\"; };\n",
         );
         s.push_str(
-            "  type \"ALPHABETIC\" { modifiers = Shift+Lock; map[Shift] = Level2; \
-             map[Lock] = Level2; level_name[Level1] = \"Base\"; level_name[Level2] = \"Caps\"; };\n",
+            "  type \"ALPHABETIC\" { modifiers = Shift+Lock; map[None] = Level1; \
+             map[Shift] = Level2; map[Lock] = Level2; map[Shift+Lock] = Level1; \
+             level_name[Level1] = \"Base\"; level_name[Level2] = \"Caps\"; };\n",
+        );
+        s.push_str(
+            "  type \"KEYPAD\" { modifiers = Shift; map[None] = Level1; map[Shift] = Level2; \
+             level_name[Level1] = \"Base\"; level_name[Level2] = \"Number\"; };\n",
         );
         s.push_str("};\n");
 
-        s.push_str("xkb_compatibility \"complete\" {\n");
+        s.push_str("xkb_compatibility \"thinkanddo\" {\n");
         s.push_str("  interpret Shift_L { action = SetMods(modifiers=Shift); };\n");
         s.push_str("  interpret Shift_R { action = SetMods(modifiers=Shift); };\n");
         s.push_str("  interpret Caps_Lock { action = LockMods(modifiers=Lock); };\n");
@@ -307,7 +315,7 @@ impl KeymapState {
         }
         for slot in &self.slots {
             let sym = format_keysym(slot.keysym);
-            s.push_str(&format!("  key <DYN{}> {{ [ {sym} ] }};\n", slot.evdev));
+            s.push_str(&format!("  key <D{:03}> {{ [ {sym} ] }};\n", slot.evdev));
         }
         s.push_str("  modifier_map Shift { <LFSH>, <RTSH> };\n");
         s.push_str("  modifier_map Lock { <CAPS> };\n");
@@ -561,5 +569,87 @@ mod tests {
         assert_eq!(len, 13);
         drop(fd);
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rendered_xkb_has_no_virtual_modifiers_and_compiles_cleanly() {
+        use std::collections::HashSet;
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let mut km = KeymapState::new();
+        let _ = km.resolve_char('ç').unwrap();
+        let raw = km.render_xkb_v1();
+        assert!(raw.ends_with(b"\0"));
+        let xkb = std::str::from_utf8(&raw[..raw.len() - 1]).unwrap();
+        assert!(!xkb.contains("virtual_modifiers"));
+
+        let mut seen_ev = HashSet::new();
+        let mut seen_names = HashSet::new();
+        for &(ev, name) in BASE_KEYCODE_NAMES {
+            assert!(name.len() <= 4, "XKB keycode name too long: {name}");
+            assert!(seen_ev.insert(ev), "duplicate evdev {ev}");
+            assert!(seen_names.insert(name), "duplicate keycode name {name}");
+        }
+        assert!(xkb.contains("<D183>"));
+        assert!(!xkb.contains("DYN"));
+        let mut seen_syms = HashSet::new();
+        for &(name, _) in BASE_SYMBOLS {
+            assert!(seen_syms.insert(name), "duplicate symbol entry {name}");
+            assert!(seen_names.contains(name), "symbol references unknown keycode {name}");
+        }
+
+        if !Path::new("/usr/bin/xkbcomp").is_file() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let out_xkm = tmp.path().join("test.xkm");
+        let mut child = Command::new("/usr/bin/xkbcomp")
+            .args(["-w", "10", "-xkm", "-"])
+            .arg(&out_xkm)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(xkb.as_bytes()).unwrap();
+        let mut stderr = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "xkbcomp failed: {stderr}");
+        assert!(stderr.trim().is_empty(), "xkbcomp emitted warnings: {stderr}");
+
+        // Also round-trip via `xkbcomp -w 10 -xkb - -` -> `xkbcomp -w 10 -xkm -` to mirror Hyprland -> Xwayland.
+        let mut c1 = Command::new("/usr/bin/xkbcomp")
+            .args(["-w", "10", "-xkb", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c1.stdin.take().unwrap().write_all(xkb.as_bytes()).unwrap();
+        let mut xkb_out = Vec::new();
+        c1.stdout.take().unwrap().read_to_end(&mut xkb_out).unwrap();
+        let mut e1 = String::new();
+        c1.stderr.take().unwrap().read_to_string(&mut e1).unwrap();
+        assert!(c1.wait().unwrap().success(), "xkbcomp -xkb failed: {e1}");
+        assert!(e1.trim().is_empty(), "xkbcomp -xkb emitted warnings: {e1}");
+        let roundtrip_txt = std::str::from_utf8(&xkb_out).unwrap();
+        assert!(!roundtrip_txt.contains("virtual_modifiers"), "unexpected virtual_modifiers in roundtrip:\n{roundtrip_txt}");
+
+        let out_xkm2 = tmp.path().join("test2.xkm");
+        let mut c2 = Command::new("/usr/bin/xkbcomp")
+            .args(["-w", "10", "-xkm", "-"])
+            .arg(&out_xkm2)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c2.stdin.take().unwrap().write_all(&xkb_out).unwrap();
+        let mut e2 = String::new();
+        c2.stderr.take().unwrap().read_to_string(&mut e2).unwrap();
+        assert!(c2.wait().unwrap().success(), "xkbcomp roundtrip failed: {e2}");
+        assert!(e2.trim().is_empty(), "xkbcomp roundtrip warnings: {e2}");
     }
 }

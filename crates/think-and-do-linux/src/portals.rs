@@ -1,9 +1,9 @@
 //! XDG Desktop Portal integration: `ScreenCast`, `RemoteDesktop` fallback, and `GlobalShortcuts`.
 
-use crate::hyprland::{is_hyprland_session, query_binds};
+use crate::hyprland::{is_hyprland_session, query_bindings_lua, query_binds};
 use crate::keymap::{unicode_to_keysym, KeymapState};
 use crate::portal_rules::{
-    make_request_path, parse_portal_response, portal_response_error, verify_stop_trigger,
+    make_request_path, parse_portal_response, portal_response_error, verify_stop_trigger_with_lua,
     DEFAULT_APP_ID, PORTAL_CALL_TIMEOUT, PORTAL_PICKER_TIMEOUT, STOP_SHORTCUT_ID,
 };
 use crate::protocol::{error_code, ActionStep, MAX_SLEEP_MS, MAX_TYPE_TEXT_CHARS};
@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::env;
 use std::os::unix::io::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -63,16 +63,58 @@ pub struct ScreenCastSession {
     pub size: Option<(i32, i32)>,
 }
 
+const PORTAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+struct SessionGuard<'a> {
+    conn: &'a Connection,
+    path: Option<OwnedObjectPath>,
+}
+
+impl<'a> SessionGuard<'a> {
+    fn new(conn: &'a Connection, path: OwnedObjectPath) -> Self {
+        Self {
+            conn,
+            path: Some(path),
+        }
+    }
+
+    fn path(&self) -> &OwnedObjectPath {
+        self.path.as_ref().expect("session path already taken")
+    }
+
+    fn disarm(mut self) -> OwnedObjectPath {
+        self.path.take().expect("session path already taken")
+    }
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            close_portal_session(self.conn, path);
+        }
+    }
+}
+
+fn close_portal_request(conn: &Connection, req_path: &str) {
+    if let Ok(proxy) = Proxy::new(conn, PORTAL_DEST, req_path, REQUEST_IFACE) {
+        let _: Result<(), _> = proxy.call("Close", &());
+    }
+}
+
+fn close_portal_session(conn: &Connection, session_path: &OwnedObjectPath) {
+    if let Ok(proxy) = Proxy::new(
+        conn,
+        PORTAL_DEST,
+        session_path.as_ref(),
+        "org.freedesktop.portal.Session",
+    ) {
+        let _: Result<(), _> = proxy.call("Close", &());
+    }
+}
+
 impl Drop for ScreenCastSession {
     fn drop(&mut self) {
-        if let Ok(proxy) = Proxy::new(
-            &self.conn,
-            PORTAL_DEST,
-            self.session_path.as_ref(),
-            "org.freedesktop.portal.Session",
-        ) {
-            let _: Result<(), _> = proxy.call("Close", &());
-        }
+        close_portal_session(&self.conn, &self.session_path);
     }
 }
 
@@ -104,34 +146,88 @@ fn subscribe_response(conn: &Connection, req_path: &str) -> Result<MessageIterat
 }
 
 fn wait_response(
-    iter: &mut MessageIterator,
+    conn: &Connection,
+    req_path: &str,
+    mut iter: MessageIterator,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Result<HashMap<String, OwnedValue>, PortalError> {
+    if cancel.load(Ordering::Acquire) {
+        close_portal_request(conn, req_path);
+        return Err(PortalError::new(
+            error_code::PORTAL_CANCELLED,
+            "portal request cancelled",
+        ));
+    }
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let _ = thread::Builder::new()
+        .name("tad-portal-wait".to_string())
+        .spawn(move || {
+            let _ = tx.send(iter.next());
+        });
+
     let deadline = Instant::now() + timeout;
     loop {
-        if Instant::now() >= deadline {
+        if cancel.load(Ordering::Acquire) {
+            close_portal_request(conn, req_path);
+            return Err(PortalError::new(
+                error_code::PORTAL_CANCELLED,
+                "portal request cancelled",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            close_portal_request(conn, req_path);
             return Err(PortalError::new(
                 error_code::PORTAL_CANCELLED,
                 "portal response timed out",
             ));
         }
-        if let Some(Ok(msg)) = iter.next() {
-            let (code, results): (u32, HashMap<String, OwnedValue>) = msg
-                .body()
-                .deserialize()
-                .map_err(|e| PortalError::new(error_code::PIPEWIRE_FAILED, e.to_string()))?;
-            let parsed = parse_portal_response(code);
-            if let Some((err_code, err_msg)) = portal_response_error(parsed) {
-                return Err(PortalError::new(err_code, err_msg));
+        let wait_step = (deadline - now).min(PORTAL_POLL_INTERVAL);
+        match rx.recv_timeout(wait_step) {
+            Ok(Some(Ok(msg))) => {
+                let (code, results): (u32, HashMap<String, OwnedValue>) = msg
+                    .body()
+                    .deserialize()
+                    .map_err(|e| PortalError::new(error_code::PIPEWIRE_FAILED, e.to_string()))?;
+                let parsed = parse_portal_response(code);
+                if let Some((err_code, err_msg)) = portal_response_error(parsed) {
+                    return Err(PortalError::new(err_code, err_msg));
+                }
+                return Ok(results);
             }
-            return Ok(results);
-        } else {
-            return Err(PortalError::new(
-                error_code::PIPEWIRE_FAILED,
-                "D-Bus signal stream closed before portal response",
-            ));
+            Ok(Some(Err(e))) => {
+                return Err(PortalError::new(
+                    error_code::PIPEWIRE_FAILED,
+                    format!("D-Bus signal error: {e}"),
+                ));
+            }
+            Ok(None) => {
+                return Err(PortalError::new(
+                    error_code::PIPEWIRE_FAILED,
+                    "D-Bus signal stream closed before portal response",
+                ));
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(PortalError::new(
+                    error_code::PIPEWIRE_FAILED,
+                    "portal response waiter exited unexpectedly",
+                ));
+            }
         }
     }
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), PortalError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(PortalError::new(
+            error_code::PORTAL_CANCELLED,
+            "portal setup cancelled",
+        ));
+    }
+    Ok(())
 }
 
 fn register_app_best_effort(conn: &Connection, id: &str) {
@@ -142,7 +238,11 @@ fn register_app_best_effort(conn: &Connection, id: &str) {
 }
 
 /// Acquire a ScreenCast session (optionally paired with RemoteDesktop fallback input).
-pub fn open_screencast(want_remote_desktop: bool) -> Result<ScreenCastSession, PortalError> {
+pub fn open_screencast(
+    want_remote_desktop: bool,
+    cancel: &AtomicBool,
+) -> Result<ScreenCastSession, PortalError> {
+    check_cancelled(cancel)?;
     let conn = Connection::session()
         .map_err(|e| PortalError::new(error_code::PIPEWIRE_FAILED, format!("D-Bus session: {e}")))?;
     let unique = conn
@@ -152,6 +252,7 @@ pub fn open_screencast(want_remote_desktop: bool) -> Result<ScreenCastSession, P
 
     let id = app_id();
     register_app_best_effort(&conn, &id);
+    check_cancelled(cancel)?;
 
     let sc_proxy = Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, SCREENCAST_IFACE)
         .map_err(|e| PortalError::new(error_code::PIPEWIRE_FAILED, e.to_string()))?;
@@ -164,11 +265,11 @@ pub fn open_screencast(want_remote_desktop: bool) -> Result<ScreenCastSession, P
         None
     };
 
-    // 1. CreateSession
+    // 1. CreateSession (subscribe BEFORE calling to avoid losing fast responses).
     let create_tok = next_token("cs");
     let sess_tok = next_token("sess");
     let create_path = make_request_path(&unique, &create_tok);
-    let mut iter = subscribe_response(&conn, &create_path)?;
+    let iter = subscribe_response(&conn, &create_path)?;
     let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
     opts.insert("handle_token", Value::from(create_tok.as_str()));
     opts.insert("session_handle_token", Value::from(sess_tok.as_str()));
@@ -176,7 +277,7 @@ pub fn open_screencast(want_remote_desktop: bool) -> Result<ScreenCastSession, P
     let _: OwnedObjectPath = create_proxy
         .call("CreateSession", &(opts,))
         .map_err(|e| PortalError::new(error_code::PIPEWIRE_FAILED, format!("CreateSession: {e}")))?;
-    let res = wait_response(&mut iter, PORTAL_CALL_TIMEOUT)?;
+    let res = wait_response(&conn, &create_path, iter, PORTAL_CALL_TIMEOUT, cancel)?;
     let session_str: String = res
         .get("session_handle")
         .and_then(|v| String::try_from(v.clone()).ok())
@@ -186,53 +287,61 @@ pub fn open_screencast(want_remote_desktop: bool) -> Result<ScreenCastSession, P
     let session_path: OwnedObjectPath = ObjectPath::try_from(session_str)
         .map_err(|e| PortalError::new(error_code::PIPEWIRE_FAILED, e.to_string()))?
         .into();
+    let session_guard = SessionGuard::new(&conn, session_path);
 
     // 2. If RemoteDesktop fallback requested, SelectDevices(keyboard | pointer = 3).
     if let Some(rd) = &rd_proxy {
+        check_cancelled(cancel)?;
         let dev_tok = next_token("sd");
         let dev_path = make_request_path(&unique, &dev_tok);
-        let mut dev_iter = subscribe_response(&conn, &dev_path)?;
+        let dev_iter = subscribe_response(&conn, &dev_path)?;
         let mut dev_opts: HashMap<&str, Value<'_>> = HashMap::new();
         dev_opts.insert("handle_token", Value::from(dev_tok.as_str()));
         dev_opts.insert("types", Value::from(3u32)); // keyboard(1) | pointer(2)
         let _: OwnedObjectPath = rd
-            .call("SelectDevices", &(session_path.as_ref(), dev_opts))
+            .call("SelectDevices", &(session_guard.path().as_ref(), dev_opts))
             .map_err(|e| {
                 PortalError::new(error_code::PIPEWIRE_FAILED, format!("SelectDevices: {e}"))
             })?;
-        wait_response(&mut dev_iter, PORTAL_CALL_TIMEOUT)?;
+        wait_response(&conn, &dev_path, dev_iter, PORTAL_CALL_TIMEOUT, cancel)?;
     }
 
-    // 3. SelectSources (monitor = 1, multiple = false, cursor_mode = 2 embedded with fallback retry).
-    if select_sources(&conn, &unique, &sc_proxy, &session_path, true).is_err() {
-        select_sources(&conn, &unique, &sc_proxy, &session_path, false)?;
+    // 3. SelectSources (monitor = 1, multiple = false, cursor_mode = 2 embedded, persist_mode = 2 with fallback retry).
+    check_cancelled(cancel)?;
+    if let Err(err) = select_sources(&conn, &unique, &sc_proxy, session_guard.path(), true, cancel) {
+        if err.code == error_code::PORTAL_CANCELLED {
+            return Err(err);
+        }
+        select_sources(&conn, &unique, &sc_proxy, session_guard.path(), false, cancel)?;
     }
 
-    // 4. Start (120 s picker timeout).
+    // 4. Start (120 s picker timeout, cancellable every 50 ms).
+    check_cancelled(cancel)?;
     let start_tok = next_token("st");
     let start_path = make_request_path(&unique, &start_tok);
-    let mut start_iter = subscribe_response(&conn, &start_path)?;
+    let start_iter = subscribe_response(&conn, &start_path)?;
     let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
     start_opts.insert("handle_token", Value::from(start_tok.as_str()));
     let start_proxy = rd_proxy.as_ref().unwrap_or(&sc_proxy);
     let _: OwnedObjectPath = start_proxy
-        .call("Start", &(session_path.as_ref(), "", start_opts))
+        .call("Start", &(session_guard.path().as_ref(), "", start_opts))
         .map_err(|e| PortalError::new(error_code::PIPEWIRE_FAILED, format!("Start: {e}")))?;
-    let start_res = wait_response(&mut start_iter, PORTAL_PICKER_TIMEOUT)?;
+    let start_res = wait_response(&conn, &start_path, start_iter, PORTAL_PICKER_TIMEOUT, cancel)?;
 
     let (node_id, position, size) = extract_first_stream(&start_res)?;
 
     // 5. OpenPipeWireRemote.
+    check_cancelled(cancel)?;
     let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
     let pw_fd: ZOwnedFd = sc_proxy
-        .call("OpenPipeWireRemote", &(session_path.as_ref(), empty_opts))
+        .call("OpenPipeWireRemote", &(session_guard.path().as_ref(), empty_opts))
         .map_err(|e| {
             PortalError::new(error_code::PIPEWIRE_FAILED, format!("OpenPipeWireRemote: {e}"))
         })?;
 
     Ok(ScreenCastSession {
-        conn,
-        session_path,
+        conn: conn.clone(),
+        session_path: session_guard.disarm(),
         pw_fd: OwnedFd::from(pw_fd),
         node_id,
         position,
@@ -245,22 +354,24 @@ fn select_sources(
     unique: &str,
     sc_proxy: &Proxy<'_>,
     session_path: &OwnedObjectPath,
-    with_cursor_mode: bool,
+    with_optional_opts: bool,
+    cancel: &AtomicBool,
 ) -> Result<(), PortalError> {
     let tok = next_token("ss");
     let path = make_request_path(unique, &tok);
-    let mut iter = subscribe_response(conn, &path)?;
+    let iter = subscribe_response(conn, &path)?;
     let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
     opts.insert("handle_token", Value::from(tok.as_str()));
     opts.insert("types", Value::from(1u32)); // monitor
     opts.insert("multiple", Value::from(false));
-    if with_cursor_mode {
+    if with_optional_opts {
         opts.insert("cursor_mode", Value::from(2u32)); // embedded
+        opts.insert("persist_mode", Value::from(2u32)); // persist until revoked
     }
     let _: OwnedObjectPath = sc_proxy
         .call("SelectSources", &(session_path.as_ref(), opts))
         .map_err(|e| PortalError::new(error_code::PIPEWIRE_FAILED, format!("SelectSources: {e}")))?;
-    wait_response(&mut iter, PORTAL_CALL_TIMEOUT)?;
+    wait_response(conn, &path, iter, PORTAL_CALL_TIMEOUT, cancel)?;
     Ok(())
 }
 
@@ -292,6 +403,8 @@ fn extract_first_stream(
 
 /// Emergency-stop shortcut monitor thread handle (triggers stop if thread dies unexpectedly).
 pub struct GlobalStopMonitor {
+    conn: Connection,
+    session_path: OwnedObjectPath,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -312,7 +425,8 @@ impl Drop for ThreadDeathStopGuard {
 }
 
 impl GlobalStopMonitor {
-    pub fn start(stop_tx: Sender<String>) -> Result<Self, PortalError> {
+    pub fn start(stop_tx: Sender<String>, cancel: &AtomicBool) -> Result<Self, PortalError> {
+        check_cancelled(cancel)?;
         let conn = Connection::session().map_err(|e| {
             PortalError::new(error_code::STOP_SHORTCUT_MISSING, format!("D-Bus: {e}"))
         })?;
@@ -325,15 +439,16 @@ impl GlobalStopMonitor {
 
         let id = app_id();
         register_app_best_effort(&conn, &id);
+        check_cancelled(cancel)?;
 
         let gs_proxy = Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, GLOBAL_SHORTCUTS_IFACE)
             .map_err(|e| PortalError::new(error_code::STOP_SHORTCUT_MISSING, e.to_string()))?;
 
-        // CreateSession
+        // CreateSession (subscribe BEFORE calling).
         let cs_tok = next_token("gscs");
         let sess_tok = next_token("gssess");
         let cs_path = make_request_path(&unique, &cs_tok);
-        let mut cs_iter = subscribe_response(&conn, &cs_path)?;
+        let cs_iter = subscribe_response(&conn, &cs_path)?;
         let mut cs_opts: HashMap<&str, Value<'_>> = HashMap::new();
         cs_opts.insert("handle_token", Value::from(cs_tok.as_str()));
         cs_opts.insert("session_handle_token", Value::from(sess_tok.as_str()));
@@ -345,7 +460,7 @@ impl GlobalStopMonitor {
                     format!("GlobalShortcuts CreateSession: {e}"),
                 )
             })?;
-        let cs_res = wait_response(&mut cs_iter, PORTAL_CALL_TIMEOUT)?;
+        let cs_res = wait_response(&conn, &cs_path, cs_iter, PORTAL_CALL_TIMEOUT, cancel)?;
         let session_str: String = cs_res
             .get("session_handle")
             .and_then(|v| String::try_from(v.clone()).ok())
@@ -358,6 +473,7 @@ impl GlobalStopMonitor {
         let session_path: OwnedObjectPath = ObjectPath::try_from(session_str)
             .map_err(|e| PortalError::new(error_code::STOP_SHORTCUT_MISSING, e.to_string()))?
             .into();
+        let session_guard = SessionGuard::new(&conn, session_path);
 
         // Subscribe to Activated BEFORE BindShortcuts.
         let act_rule = MatchRule::builder()
@@ -370,10 +486,11 @@ impl GlobalStopMonitor {
         let mut act_iter = MessageIterator::for_match_rule(act_rule, &conn, Some(16))
             .map_err(|e| PortalError::new(error_code::STOP_SHORTCUT_MISSING, e.to_string()))?;
 
-        // BindShortcuts
+        // BindShortcuts (subscribe BEFORE calling).
+        check_cancelled(cancel)?;
         let bind_tok = next_token("gsbind");
         let bind_path = make_request_path(&unique, &bind_tok);
-        let mut bind_iter = subscribe_response(&conn, &bind_path)?;
+        let bind_iter = subscribe_response(&conn, &bind_path)?;
         let mut sc_props: HashMap<&str, Value<'_>> = HashMap::new();
         sc_props.insert("description", Value::from("Stop Think and Do"));
         sc_props.insert("preferred_trigger", Value::from("SUPER+SHIFT+Escape"));
@@ -384,7 +501,7 @@ impl GlobalStopMonitor {
         let _: OwnedObjectPath = gs_proxy
             .call(
                 "BindShortcuts",
-                &(session_path.as_ref(), shortcuts, "", bind_opts),
+                &(session_guard.path().as_ref(), shortcuts, "", bind_opts),
             )
             .map_err(|e| {
                 PortalError::new(
@@ -392,14 +509,16 @@ impl GlobalStopMonitor {
                     format!("BindShortcuts: {e}"),
                 )
             })?;
-        let bind_res = wait_response(&mut bind_iter, Duration::from_secs(15))?;
+        let bind_res = wait_response(&conn, &bind_path, bind_iter, Duration::from_secs(15), cancel)?;
         let trigger_desc = extract_trigger_description(&bind_res, STOP_SHORTCUT_ID);
         let on_hypr = is_hyprland_session();
         let binds_out = if on_hypr { query_binds() } else { None };
-        verify_stop_trigger(
+        let lua_out = if on_hypr { query_bindings_lua() } else { None };
+        verify_stop_trigger_with_lua(
             &trigger_desc,
             on_hypr,
             binds_out.as_deref(),
+            lua_out.as_deref(),
             &id,
             STOP_SHORTCUT_ID,
         )
@@ -407,7 +526,8 @@ impl GlobalStopMonitor {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
-        let expected_session = session_path.to_string();
+        let session_path_owned = session_guard.disarm();
+        let expected_session = session_path_owned.to_string();
 
         let handle = thread::Builder::new()
             .name("tad-global-stop".to_string())
@@ -434,6 +554,8 @@ impl GlobalStopMonitor {
             .map_err(|e| PortalError::new(error_code::STOP_SHORTCUT_MISSING, e.to_string()))?;
 
         Ok(Self {
+            conn: conn.clone(),
+            session_path: session_path_owned,
             shutdown,
             handle: Some(handle),
         })
@@ -443,6 +565,7 @@ impl GlobalStopMonitor {
 impl Drop for GlobalStopMonitor {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        close_portal_session(&self.conn, &self.session_path);
         let _ = self.handle.take();
     }
 }

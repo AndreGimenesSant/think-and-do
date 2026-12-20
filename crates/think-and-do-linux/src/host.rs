@@ -18,7 +18,8 @@ use std::io::{BufReader, ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -439,35 +440,39 @@ impl EngineConn {
 }
 
 struct HostBackends {
-    frame_source: Box<dyn FrameSource>,
-    input: Box<dyn InputBackend>,
+    frame_source: Box<dyn FrameSource + Send>,
+    input: Box<dyn InputBackend + Send>,
     stream_bounds: StreamBounds,
     stop_rx: Receiver<String>,
-    _keep_alive: Vec<Box<dyn std::any::Any>>,
+    _keep_alive: Vec<Box<dyn std::any::Any + Send>>,
 }
 
-fn init_backends(args: &CliArgs, paths: &RuntimePaths) -> Result<HostBackends, String> {
-    if args.fake {
-        let (_tx, rx) = mpsc::channel();
-        let input: Box<dyn InputBackend> = if args.allow_drive {
-            Box::new(FakeInput::default())
-        } else {
-            Box::new(ReadOnlyInput)
-        };
-        return Ok(HostBackends {
-            frame_source: Box::new(FakeFrameSource::new(1280, 832)),
-            input,
-            stream_bounds: StreamBounds {
-                origin_x: 0.0,
-                origin_y: 0.0,
-                width: 1280.0,
-                height: 832.0,
-            },
-            stop_rx: rx,
-            _keep_alive: Vec::new(),
-        });
+fn init_fake_backends(args: &CliArgs) -> HostBackends {
+    let (_tx, rx) = mpsc::channel();
+    let input: Box<dyn InputBackend + Send> = if args.allow_drive {
+        Box::new(FakeInput::default())
+    } else {
+        Box::new(ReadOnlyInput)
+    };
+    HostBackends {
+        frame_source: Box::new(FakeFrameSource::new(1280, 832)),
+        input,
+        stream_bounds: StreamBounds {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 1280.0,
+            height: 832.0,
+        },
+        stop_rx: rx,
+        _keep_alive: Vec::new(),
     }
+}
 
+fn init_real_backends(
+    args: &CliArgs,
+    paths: &RuntimePaths,
+    cancel: &AtomicBool,
+) -> Result<HostBackends, String> {
     #[cfg(feature = "pipewire")]
     {
         use crate::pipewire_stream::PipeWireCapture;
@@ -476,14 +481,7 @@ fn init_backends(args: &CliArgs, paths: &RuntimePaths) -> Result<HostBackends, S
         use crate::wl_input::WaylandVirtualInput;
 
         let (stop_tx, stop_rx) = mpsc::channel();
-        let mut keep_alive: Vec<Box<dyn std::any::Any>> = Vec::new();
-
-        // Register and fail-close emergency stop shortcut BEFORE opening Drive input.
-        if args.allow_drive {
-            let monitor = GlobalStopMonitor::start(stop_tx)
-                .map_err(|e| format!("{}: {}", e.code, e.message))?;
-            keep_alive.push(Box::new(monitor));
-        }
+        let mut keep_alive: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
 
         let native_wl = if args.allow_drive {
             WaylandVirtualInput::connect(&paths.root).ok()
@@ -492,17 +490,42 @@ fn init_backends(args: &CliArgs, paths: &RuntimePaths) -> Result<HostBackends, S
         };
         let need_rd = args.allow_drive && native_wl.is_none();
 
-        let sc = open_screencast(need_rd).map_err(|e| format!("{}: {}", e.code, e.message))?;
+        // Always open ScreenCast FIRST so GlobalShortcuts never blocks or prevents the display picker.
+        let sc =
+            open_screencast(need_rd, cancel).map_err(|e| format!("{}: {}", e.code, e.message))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(format!("{}: portal setup cancelled", error_code::PORTAL_CANCELLED));
+        }
+
         let pw_fd = sc
             .pw_fd
             .try_clone()
             .map_err(|e| format!("dup pipewire fd: {e}"))?;
         let capture = PipeWireCapture::start(pw_fd, sc.node_id, PIPEWIRE_FIRST_FRAME_TIMEOUT)
             .map_err(|e| format!("{}: {e}", error_code::PIPEWIRE_FAILED))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(format!("{}: portal setup cancelled", error_code::PORTAL_CANCELLED));
+        }
+
         let (raw_w, raw_h) = capture.raw_dims();
         let bounds = resolve_stream_bounds(sc.position, sc.size, raw_w, raw_h);
 
-        let input: Box<dyn InputBackend> = if !args.allow_drive {
+        // Bind GlobalShortcuts AFTER ScreenCast; degrade cleanly with a log warning if unavailable.
+        if args.allow_drive {
+            match GlobalStopMonitor::start(stop_tx, cancel) {
+                Ok(monitor) => keep_alive.push(Box::new(monitor)),
+                Err(e) if e.code == error_code::PORTAL_CANCELLED => {
+                    return Err(format!("{}: {}", e.code, e.message));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "warning: global stop shortcut unavailable ({e}); continuing with control.sock/UI stop and mouse takeover"
+                    );
+                }
+            }
+        }
+
+        let input: Box<dyn InputBackend + Send> = if !args.allow_drive {
             Box::new(ReadOnlyInput)
         } else if let Some(wl) = native_wl {
             Box::new(wl)
@@ -526,46 +549,68 @@ fn init_backends(args: &CliArgs, paths: &RuntimePaths) -> Result<HostBackends, S
 
     #[cfg(not(feature = "pipewire"))]
     {
-        let _ = paths;
+        let _ = (args, paths, cancel);
         Err("compiled without 'pipewire' feature; pass --fake for headless tests".to_string())
     }
+}
+
+fn make_displays(bounds: StreamBounds, fake: bool) -> Vec<DisplayInfo> {
+    vec![DisplayInfo {
+        id: 1,
+        origin_x: bounds.origin_x,
+        origin_y: bounds.origin_y,
+        logical_w: bounds.width,
+        logical_h: bounds.height,
+        scale: if fake { 2.0 } else { 1.0 },
+    }]
 }
 
 pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
     install_signal_handlers();
     let paths = ensure_runtime_paths(args.runtime_dir.as_deref())?;
     let ui_lang = detect_ui_lang();
-    let mut backends = init_backends(args, &paths)?;
-
     let mut overlay = OverlayStore::new(&args.mode);
-    let displays = vec![DisplayInfo {
-        id: 1,
-        origin_x: backends.stream_bounds.origin_x,
-        origin_y: backends.stream_bounds.origin_y,
-        logical_w: backends.stream_bounds.width,
-        logical_h: backends.stream_bounds.height,
-        scale: if args.fake { 2.0 } else { 1.0 },
-    }];
     let caps: Vec<&str> = if args.allow_drive {
         vec!["ink", "answer_card", "hyprland_ipc", "second_cursor", "virtual_input"]
     } else {
         vec!["ink", "answer_card", "hyprland_ipc", "second_cursor"]
     };
 
-    let mut engine = Some(EngineConn::connect_and_handshake(
-        &paths,
-        &args.mode,
-        args.allow_drive,
-        ui_lang,
-        &displays,
-        &caps,
-        STARTUP_ENGINE_TIMEOUT,
-    )?);
-    if let Some(ref eng) = engine {
+    let mut backends: Option<HostBackends> = None;
+    let mut displays: Vec<DisplayInfo> = Vec::new();
+    let mut engine: Option<EngineConn> = None;
+    let cancel_portal = Arc::new(AtomicBool::new(false));
+    let mut setup_rx: Option<Receiver<Result<HostBackends, String>>> = None;
+    let mut setup_handle: Option<thread::JoinHandle<()>> = None;
+
+    if args.fake {
+        let b = init_fake_backends(args);
+        displays = make_displays(b.stream_bounds, true);
+        let eng = EngineConn::connect_and_handshake(
+            &paths,
+            &args.mode,
+            args.allow_drive,
+            ui_lang,
+            &displays,
+            &caps,
+            STARTUP_ENGINE_TIMEOUT,
+        )?;
         overlay.snapshot.session_id = eng.session_id.clone();
+        overlay.mark_dirty();
+        backends = Some(b);
+        engine = Some(eng);
+    } else {
+        overlay.snapshot.state = "starting".to_string();
+        overlay.snapshot.label = if ui_lang == "pt" {
+            "Selecione seu monitor na tela...".to_string()
+        } else {
+            "Select your display...".to_string()
+        };
         overlay.mark_dirty();
     }
 
+    // Bind control.sock and flush desktop.json BEFORE starting blocking portal setup
+    // so --status, --stop, and --quit respond immediately while the picker is open.
     remove_if_exists(&paths.control_sock);
     let control_listener = UnixListener::bind(&paths.control_sock)
         .map_err(|e| format!("bind {}: {e}", paths.control_sock.display()))?;
@@ -574,6 +619,22 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
         .set_nonblocking(true)
         .map_err(|e| e.to_string())?;
     let _ = overlay.flush(&paths.desktop_json);
+
+    if !args.fake {
+        let (tx, rx) = mpsc::channel();
+        let args_bg = args.clone();
+        let paths_bg = paths.clone();
+        let cancel_bg = Arc::clone(&cancel_portal);
+        let handle = thread::Builder::new()
+            .name("tad-portal-setup".to_string())
+            .spawn(move || {
+                let res = init_real_backends(&args_bg, &paths_bg, &cancel_bg);
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("spawn portal setup thread: {e}"))?;
+        setup_rx = Some(rx);
+        setup_handle = Some(handle);
+    }
 
     let mut frame_seq: u64 = 0;
     let mut last_frame_sent = Instant::now() - FRAME_POLL_INTERVAL;
@@ -585,24 +646,65 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
     let mut last_win_count: Option<usize> = None;
     let mut job_active = false;
     let mut quitting = false;
+    let mut setup_error: Option<String> = None;
 
     while !quitting && !SIGNAL_STOP.load(Ordering::Acquire) {
-        // 1. Highest priority: global emergency stop / shortcut thread death.
-        if let Ok(reason) = backends.stop_rx.try_recv() {
-            backends.input.release_all();
-            expected_cursor = None;
-            job_active = false;
-            if let Some(ref mut eng) = engine {
-                let _ = eng.send("emergency_stop", json!({"source": "shortcut", "detail": reason}));
+        // 0. Poll async portal setup when still starting.
+        if let Some(rx) = setup_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(b)) => {
+                    setup_rx = None;
+                    if let Some(h) = setup_handle.take() {
+                        let _ = h.join();
+                    }
+                    displays = make_displays(b.stream_bounds, false);
+                    backends = Some(b);
+                    overlay.snapshot.label.clear();
+                    overlay.snapshot.state = "reconnecting".to_string();
+                    overlay.mark_dirty();
+                    next_reconnect = Instant::now();
+                    reconnect_backoff = RECONNECT_INITIAL;
+                }
+                Ok(Err(err)) => {
+                    if let Some(h) = setup_handle.take() {
+                        let _ = h.join();
+                    }
+                    overlay.snapshot.last_error = err.clone();
+                    setup_error = Some(err);
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    let err = "portal setup thread exited unexpectedly".to_string();
+                    overlay.snapshot.last_error = err.clone();
+                    setup_error = Some(err);
+                    break;
+                }
+                Err(TryRecvError::Empty) => {}
             }
-            overlay.snapshot.state = "idle".to_string();
-            overlay.snapshot.pending_approval = None;
-            overlay.snapshot.active_cursor = None;
-            overlay.mark_dirty();
-            finish_waiter(
-                &mut waiter,
-                ControlReply::err(error_code::STOPPED, "emergency stop triggered", Some(overlay.snapshot.to_value())),
-            );
+        }
+
+        // 1. Highest priority: global emergency stop / shortcut thread death.
+        if let Some(ref mut b) = backends {
+            if let Ok(reason) = b.stop_rx.try_recv() {
+                b.input.release_all();
+                expected_cursor = None;
+                job_active = false;
+                if let Some(ref mut eng) = engine {
+                    let _ = eng.send("emergency_stop", json!({"source": "shortcut", "detail": reason}));
+                }
+                overlay.snapshot.state = "idle".to_string();
+                overlay.snapshot.pending_approval = None;
+                overlay.snapshot.active_cursor = None;
+                overlay.mark_dirty();
+                finish_waiter(
+                    &mut waiter,
+                    ControlReply::err(
+                        error_code::STOPPED,
+                        "emergency stop triggered",
+                        Some(overlay.snapshot.to_value()),
+                    ),
+                );
+            }
         }
 
         // 2. Physical mouse-move takeover check (Drive mode, active job, no pending approval).
@@ -611,32 +713,34 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
             && job_active
             && overlay.snapshot.pending_approval.is_none()
         {
-            if let (Some(base), Some(curr)) = (expected_cursor, query_cursorpos()) {
-                if cursor_exceeded_threshold(base, curr, args.takeover_px) {
-                    backends.input.release_all();
-                    expected_cursor = None;
-                    job_active = false;
-                    if let Some(ref mut eng) = engine {
-                        let _ = eng.send(
-                            "emergency_stop",
-                            json!({"source": "mouse_move", "detail": "cursor displaced"}),
+            if let Some(ref mut b) = backends {
+                if let (Some(base), Some(curr)) = (expected_cursor, query_cursorpos()) {
+                    if cursor_exceeded_threshold(base, curr, args.takeover_px) {
+                        b.input.release_all();
+                        expected_cursor = None;
+                        job_active = false;
+                        if let Some(ref mut eng) = engine {
+                            let _ = eng.send(
+                                "emergency_stop",
+                                json!({"source": "mouse_move", "detail": "cursor displaced"}),
+                            );
+                        }
+                        overlay.set_takeover_notice(ui_lang);
+                        finish_waiter(
+                            &mut waiter,
+                            ControlReply::err(
+                                error_code::STOPPED,
+                                "user moved mouse",
+                                Some(overlay.snapshot.to_value()),
+                            ),
                         );
                     }
-                    overlay.set_takeover_notice(ui_lang);
-                    finish_waiter(
-                        &mut waiter,
-                        ControlReply::err(
-                            error_code::STOPPED,
-                            "user moved mouse",
-                            Some(overlay.snapshot.to_value()),
-                        ),
-                    );
                 }
             }
         }
 
         // 3. Reconnect silently if engine disconnected (keeping PipeWire stream alive!).
-        if engine.is_none() && Instant::now() >= next_reconnect {
+        if backends.is_some() && engine.is_none() && Instant::now() >= next_reconnect {
             match EngineConn::connect_and_handshake(
                 &paths,
                 &overlay.snapshot.mode,
@@ -660,7 +764,7 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
             }
         }
 
-        // 4. Accept non-blocking control.sock requests.
+        // 4. Accept non-blocking control.sock requests (even while waiting for ScreenCast picker).
         loop {
             match control_listener.accept() {
                 Ok((client, _)) => {
@@ -697,20 +801,31 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
                         }
                     };
 
-                    let is_shutdown = handle_control_request(
-                        req,
-                        client,
-                        args,
-                        &mut engine,
-                        &mut backends,
-                        &mut overlay,
-                        &mut waiter,
-                        &mut job_active,
-                        &mut expected_cursor,
-                        &mut frame_seq,
-                        &mut last_frame_sent,
-                    );
+                    let is_shutdown = if let Some(ref mut b) = backends {
+                        handle_control_request(
+                            req,
+                            client,
+                            args,
+                            &mut engine,
+                            b,
+                            &mut overlay,
+                            &mut waiter,
+                            &mut job_active,
+                            &mut expected_cursor,
+                            &mut frame_seq,
+                            &mut last_frame_sent,
+                        )
+                    } else {
+                        handle_control_request_starting(
+                            req,
+                            client,
+                            args,
+                            &cancel_portal,
+                            &mut overlay,
+                        )
+                    };
                     if is_shutdown {
+                        cancel_portal.store(true, Ordering::Release);
                         quitting = true;
                         break;
                     }
@@ -725,7 +840,7 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
 
         // 5. Drain incoming messages from brain.sock.
         let mut disconnect_reason: Option<String> = None;
-        if let Some(ref mut eng) = engine {
+        if let (Some(ref mut b), Some(ref mut eng)) = (backends.as_mut(), engine.as_mut()) {
             for _ in 0..32 {
                 match eng.try_recv() {
                     Ok(Some(env)) => {
@@ -733,7 +848,7 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
                             env,
                             args,
                             eng,
-                            &mut backends,
+                            b,
                             &mut overlay,
                             &mut waiter,
                             &mut job_active,
@@ -755,7 +870,9 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
             }
         }
         if disconnect_reason.is_some() {
-            backends.input.release_all();
+            if let Some(ref mut b) = backends {
+                b.input.release_all();
+            }
             engine = None;
             job_active = false;
             expected_cursor = None;
@@ -776,15 +893,15 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
             && overlay.snapshot.pending_approval.is_none()
             && last_frame_sent.elapsed() >= FRAME_POLL_INTERVAL
         {
-            if let Some(ref mut eng) = engine {
-                if publish_frame(eng, &backends, args, &mut frame_seq, "poll").is_ok() {
+            if let (Some(ref b), Some(ref mut eng)) = (backends.as_ref(), engine.as_mut()) {
+                if publish_frame(eng, b, args, &mut frame_seq, "poll").is_ok() {
                     last_frame_sent = Instant::now();
                 }
             }
         }
 
         // 7. Forward Hyprland metadata when changed (gracefully skipped if unavailable).
-        if !args.fake && engine.is_some() {
+        if !args.fake && backends.is_some() && engine.is_some() {
             let win = query_activewindow();
             let count = query_window_count();
             let sig = win
@@ -794,11 +911,11 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
             if sig != last_win_sig || count != last_win_count {
                 last_win_sig = sig;
                 last_win_count = count;
-                if let Some(ref mut eng) = engine {
+                if let (Some(ref b), Some(ref mut eng)) = (backends.as_ref(), engine.as_mut()) {
                     let _ = eng.send(
                         "host_status",
                         json!({
-                            "held_keys": backends.input.held_names(),
+                            "held_keys": b.input.held_names(),
                             "cursor": query_cursorpos().map(|(x, y)| json!({"x": x, "y": y})),
                             "active_window": win,
                             "window_count": count,
@@ -827,8 +944,20 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
         thread::sleep(LOOP_TICK);
     }
 
-    // Graceful teardown.
-    backends.input.release_all();
+    // Graceful teardown (cancel any pending portal request and give it a brief window to close).
+    cancel_portal.store(true, Ordering::Release);
+    if let Some(handle) = setup_handle.take() {
+        let wait_until = Instant::now() + Duration::from_millis(600);
+        while !handle.is_finished() && Instant::now() < wait_until {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        }
+    }
+    if let Some(ref mut b) = backends {
+        b.input.release_all();
+    }
     if let Some(ref mut eng) = engine {
         let _ = eng.send("close_session", json!({"reason": "shutdown"}));
     }
@@ -839,7 +968,75 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
     overlay.set_stopped();
     let _ = overlay.flush(&paths.desktop_json);
     remove_if_exists(&paths.control_sock);
-    Ok(())
+    match setup_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn handle_control_request_starting(
+    req: ControlRequest,
+    client: UnixStream,
+    args: &CliArgs,
+    cancel_portal: &AtomicBool,
+    overlay: &mut OverlayStore,
+) -> bool {
+    match req.op.as_str() {
+        "status" => {
+            let _ = send_control_reply(
+                &client,
+                &ControlReply::ok(overlay.snapshot.to_value(), Vec::new(), 0),
+            );
+        }
+        "clear_overlay" => {
+            overlay.clear_overlay();
+            let _ = send_control_reply(
+                &client,
+                &ControlReply::ok(overlay.snapshot.to_value(), Vec::new(), 0),
+            );
+        }
+        "switch_mode" => {
+            let target = req.mode.unwrap_or_else(|| "guide".to_string());
+            if target == "drive" && !args.allow_drive {
+                let _ = send_control_reply(
+                    &client,
+                    &ControlReply::err(
+                        error_code::DRIVE_NOT_PERMITTED,
+                        "host started without --allow-drive",
+                        Some(overlay.snapshot.to_value()),
+                    ),
+                );
+                return false;
+            }
+            overlay.snapshot.mode = target;
+            overlay.mark_dirty();
+            let _ = send_control_reply(
+                &client,
+                &ControlReply::ok(overlay.snapshot.to_value(), Vec::new(), 0),
+            );
+        }
+        "halt" | "shutdown" => {
+            cancel_portal.store(true, Ordering::Release);
+            overlay.set_stopped();
+            let _ = send_control_reply(
+                &client,
+                &ControlReply::ok(overlay.snapshot.to_value(), Vec::new(), 0),
+            );
+            return true;
+        }
+        "submit" | "approve" => {
+            let _ = send_control_reply(
+                &client,
+                &ControlReply::err(
+                    error_code::STOPPED,
+                    "still waiting for display selection",
+                    Some(overlay.snapshot.to_value()),
+                ),
+            );
+        }
+        _ => {}
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
