@@ -141,6 +141,12 @@ _WAKE_PHONETIC_ALIASES = {
         "redo",
         "re do",
         "re du",
+        "redu",
+        "reidu",
+        "rei du",
+        "aido",
+        "ai do",
+        "ai du",
     ),
     "think and do": (
         "think and do",
@@ -157,7 +163,25 @@ _HEY_DO_PREFIXES = frozenset(
     {"hey", "hei", "hay", "ei", "ey", "eii", "oi", "ok", "okay", "rei", "re", "he", "ai", "ae"}
 )
 _HEY_DO_SUFFIXES = frozenset({"do", "du", "doo", "dou", "doe", "dough", "duh", "dew", "dhu", "dho"})
-_HEY_DO_JOINED = re.compile(r"(?:h?e[iy]|hay|re[iy]?|oi)-?d(?:o|u|oo|ou|oe)")
+_HEY_DO_JOINED = re.compile(r"(?:h?e[iy]|hay|re[iy]?|a[iy]|oi)-?d(?:o|u|oo|ou|oe)")
+
+_EMBEDDED_WAKE_PHRASES = (
+    "think and do",
+    "hey do",
+    "ei do",
+    "ei du",
+    "hey du",
+    "rei do",
+    "rei du",
+    "re do",
+    "re du",
+    "ai do",
+    "ai du",
+    "reidu",
+    "redu",
+    "redo",
+    "aido",
+)
 
 _NOISE_TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
 _POLITE_TOKENS = frozenset({"hey", "ei", "oi", "please", "por", "favor", "plz"})
@@ -682,6 +706,208 @@ def match_wake_word(text: str, wake_words: list[str] | None = None) -> tuple[boo
     return False, ""
 
 
+def find_embedded_wake_word(
+    text: str, wake_words: list[str] | None = None
+) -> tuple[bool, str]:
+    """Find an explicit wake phrase embedded after leading speaker-bleed words."""
+    del wake_words  # Explicit multi-token/distinct phrases only (avoid bare 'think' bleed).
+    cleaned = clean_transcript(text)
+    if not cleaned:
+        return False, ""
+    tokens = list(re.finditer(r"[^\s]+", cleaned))
+    norm_tokens = [normalize_utterance(m.group(0)) for m in tokens]
+    pairs = [(m, nt) for m, nt in zip(tokens, norm_tokens, strict=True) if nt]
+    if len(pairs) < 2:
+        return False, ""
+    norm_only = [nt for _, nt in pairs]
+    for idx in range(1, len(pairs)):
+        for phrase in _EMBEDDED_WAKE_PHRASES:
+            parts = phrase.split()
+            n = len(parts)
+            if idx + n <= len(norm_only) and norm_only[idx : idx + n] == parts:
+                end_pos = pairs[idx + n - 1][0].end()
+                remainder = cleaned[end_pos:].lstrip(" ,.:;!?-—–")
+                return True, remainder.strip()
+    return False, ""
+
+
+_AUDIO_STATE_CACHE: dict[str, float | bool] = {"ts": 0.0, "playing": False}
+_AUDIO_CACHE_TTL_S = 0.8
+
+
+def list_mpris_players() -> list[str]:
+    """List active MPRIS D-Bus player bus names; degrade cleanly to [] on error."""
+    try:
+        res = subprocess.run(
+            ["busctl", "--user", "--list"],
+            capture_output=True,
+            text=True,
+            timeout=0.6,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+    players: list[str] = []
+    for raw_line in res.stdout.splitlines():
+        name = raw_line.strip().split(" ", 1)[0]
+        if name.startswith("org.mpris.MediaPlayer2."):
+            players.append(name)
+    return sorted(set(players))
+
+
+def is_system_audio_playing(*, use_cache: bool = True) -> bool:
+    """Detect live speaker playback via PipeWire/Pulse `sink-inputs` or MPRIS fallback."""
+    now = time.monotonic()
+    if use_cache and (now - float(_AUDIO_STATE_CACHE["ts"])) < _AUDIO_CACHE_TTL_S:
+        return bool(_AUDIO_STATE_CACHE["playing"])
+
+    playing = False
+    try:
+        res = subprocess.run(
+            ["pactl", "list", "sink-inputs"],
+            capture_output=True,
+            text=True,
+            timeout=0.6,
+            check=False,
+        )
+        if res.returncode == 0 and "corked: no" in res.stdout.lower():
+            playing = True
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if not playing:
+        for svc in list_mpris_players():
+            try:
+                res = subprocess.run(
+                    [
+                        "busctl",
+                        "--user",
+                        "get-property",
+                        svc,
+                        "/org/mpris/MediaPlayer2",
+                        "org.mpris.MediaPlayer2.Player",
+                        "PlaybackStatus",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=0.6,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if res.returncode == 0 and "playing" in res.stdout.lower():
+                playing = True
+                break
+
+    _AUDIO_STATE_CACHE["ts"] = now
+    _AUDIO_STATE_CACHE["playing"] = playing
+    return playing
+
+
+def mpris_control(method: str) -> bool:
+    """Invoke Pause/Play/PlayPause directly on active MPRIS players (0 LLM tokens)."""
+    if method not in ("Pause", "Play", "PlayPause"):
+        return False
+    ok = False
+    for svc in list_mpris_players():
+        try:
+            res = subprocess.run(
+                [
+                    "busctl",
+                    "--user",
+                    "call",
+                    svc,
+                    "/org/mpris/MediaPlayer2",
+                    "org.mpris.MediaPlayer2.Player",
+                    method,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.8,
+                check=False,
+            )
+            if res.returncode == 0:
+                ok = True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return ok
+
+
+_LOCAL_PAUSE_PHRASES = frozenset(
+    {
+        "pausa",
+        "pause",
+        "pausar",
+        "pausa o video",
+        "pause o video",
+        "pausar o video",
+        "pausar video",
+        "pausa a musica",
+        "pausa o som",
+        "da pause",
+        "pause video",
+        "pause the video",
+        "pause audio",
+        "stop the video",
+        "para o video",
+    }
+)
+
+_LOCAL_PLAY_PHRASES = frozenset(
+    {
+        "continua o video",
+        "continuar video",
+        "volta o video",
+        "retoma o video",
+        "da play",
+        "play video",
+        "resume video",
+        "resume the video",
+        "continue the video",
+        "unpause",
+    }
+)
+
+_BLEED_PAUSE_RESCUE_PHRASES = (
+    "pausa o video",
+    "pause o video",
+    "pausar o video",
+    "para o video",
+    "pause the video",
+    "pause your video",
+    "stop the video",
+    "hey do pausa",
+    "hey do pause",
+)
+
+
+def match_local_media_command(
+    text: str, *, media_playing: bool = False, wake_words: list[str] | None = None
+) -> str | None:
+    """Match 0-token local MPRIS media commands, including pause rescue inside speaker bleed."""
+    cleaned = clean_transcript(text)
+    if not cleaned:
+        return None
+    matched, rem = match_wake_word(cleaned, wake_words)
+    target = rem if (matched and rem) else cleaned
+    norm = normalize_utterance(target)
+    if norm and len(norm.split()) <= 6:
+        if norm in _LOCAL_PAUSE_PHRASES:
+            return "Pause"
+        if norm in _LOCAL_PLAY_PHRASES:
+            return "Play"
+        if norm in ("play", "continua") and (not media_playing or matched):
+            return "Play"
+
+    if media_playing:
+        full_norm = normalize_utterance(cleaned)
+        if any(_contains_phrase(full_norm, p) for p in _BLEED_PAUSE_RESCUE_PHRASES):
+            return "Pause"
+    return None
+
+
 def rms_dbfs(pcm: bytes) -> float:
     s = array.array("h")
     s.frombytes(pcm[: len(pcm) // 2 * 2])
@@ -917,7 +1143,11 @@ _FOLLOWUP_STEER_PREFIXES = (
     "instead",
 )
 
-_DESKTOP_ACTION_VERBS = frozenset(
+_TECH_UNIVERSAL_VERBS = frozenset(
+    {"play", "pause", "click", "scroll", "open", "close", "stop", "mute"}
+)
+
+_PT_DESKTOP_ACTION_VERBS = frozenset(
     {
         "abra",
         "abre",
@@ -984,8 +1214,6 @@ _DESKTOP_ACTION_VERBS = frozenset(
         "toca",
         "toque",
         "pausa",
-        "pause",
-        "play",
         "muta",
         "minimiza",
         "maximiza",
@@ -1006,6 +1234,11 @@ _DESKTOP_ACTION_VERBS = frozenset(
         "traduz",
         "traduza",
         "leia",
+    }
+)
+
+_EN_DESKTOP_ACTION_VERBS = frozenset(
+    {
         "open",
         "close",
         "click",
@@ -1034,8 +1267,12 @@ _DESKTOP_ACTION_VERBS = frozenset(
         "summarize",
         "translate",
         "read",
+        "play",
+        "pause",
     }
 )
+
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;\n]+|\b(?:e|and|depois|then)\b", re.IGNORECASE)
 
 _UI_APP_NOUNS = frozenset(
     {
@@ -1076,7 +1313,7 @@ _UI_APP_NOUNS = frozenset(
     }
 )
 
-_UI_DEICTIC_WORDS = frozenset(
+_PT_UI_DEICTIC_WORDS = frozenset(
     {
         "onde",
         "como",
@@ -1089,13 +1326,18 @@ _UI_DEICTIC_WORDS = frozenset(
         "segundo",
         "terceiro",
         "fullscreen",
+    }
+)
+
+_EN_UI_DEICTIC_WORDS = frozenset(
+    {
         "where",
         "how",
         "which",
         "what",
-        "this",
         "first",
         "second",
+        "fullscreen",
     }
 )
 
@@ -1192,12 +1434,31 @@ def _contains_phrase(norm: str, phrase: str) -> bool:
     return bool(re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", norm))
 
 
+def _has_clause_leading_verb(cleaned: str, allowed_verbs: frozenset[str]) -> bool:
+    for raw_clause in _CLAUSE_SPLIT_RE.split(cleaned):
+        c_norm = normalize_utterance(raw_clause)
+        if not c_norm:
+            continue
+        c_words = c_norm.split()
+        if set(c_words[:5]) & allowed_verbs:
+            return True
+        for pfx in sorted(_FOLLOWUP_STEER_PREFIXES, key=len, reverse=True):
+            p_words = pfx.split()
+            if c_words[: len(p_words)] == p_words:
+                after = c_words[len(p_words) : len(p_words) + 4]
+                if set(after) & allowed_verbs:
+                    return True
+                break
+    return False
+
+
 def is_addressed_to_agent(
     text: str,
     *,
     wake_words: list[str] | None = None,
     expects_reply: bool = False,
     has_pending_approval: bool = False,
+    lang: str | None = None,
 ) -> bool:
     """0-token local classifier separating conversational follow-ups from ambient room chatter."""
     cleaned = clean_transcript(text)
@@ -1222,7 +1483,17 @@ def is_addressed_to_agent(
     words = norm.split()
     tokens = set(words)
 
-    has_action_verb = bool(tokens & _DESKTOP_ACTION_VERBS)
+    # Anti-monologue cap: reject >24-word ambient narration with no wake word.
+    if len(words) > 24:
+        return False
+
+    active_lang = (lang or detect_lang()).lower()
+    allowed_verbs = (
+        (_PT_DESKTOP_ACTION_VERBS | _TECH_UNIVERSAL_VERBS)
+        if active_lang.startswith("pt")
+        else (_PT_DESKTOP_ACTION_VERBS | _EN_DESKTOP_ACTION_VERBS)
+    )
+    has_action_verb = bool(tokens & allowed_verbs)
     has_ui_noun = bool(tokens & _UI_APP_NOUNS)
 
     # Step B: strong rejection for human-human / ambient room chatter.
@@ -1246,9 +1517,14 @@ def is_addressed_to_agent(
     # Step D: positive desktop/UI match required inside follow-up or busy window.
     if any(norm == pfx or norm.startswith(pfx + " ") for pfx in _FOLLOWUP_STEER_PREFIXES):
         return True
-    if has_action_verb:
+    if has_action_verb and _has_clause_leading_verb(cleaned, allowed_verbs):
         return True
-    has_deictic = bool(tokens & _UI_DEICTIC_WORDS) or any(
+    allowed_deictics = (
+        _PT_UI_DEICTIC_WORDS
+        if active_lang.startswith("pt")
+        else (_PT_UI_DEICTIC_WORDS | _EN_UI_DEICTIC_WORDS)
+    )
+    has_deictic = bool(tokens & allowed_deictics) or any(
         _contains_phrase(norm, p) for p in _UI_DEICTIC_PHRASES
     )
     if has_ui_noun and has_deictic:
@@ -1929,8 +2205,10 @@ def send_or_steer(
     *,
     chained_from_recent: bool = False,
     source: str = "voice",
+    media_playing: bool | None = None,
+    media_fn=None,
 ) -> tuple[bool, str]:
-    """Dispatch text/voice with 0-token local stop/approve/mode + atomic `replace_active`."""
+    """Dispatch text/voice with 0-token local stop/approve/mode/media + atomic `replace_active`."""
     cleaned = clean_transcript(text)
     if not cleaned:
         return False, ""
@@ -1991,6 +2269,19 @@ def send_or_steer(
             "answer": _tr("Switched to Answer Mode", "Modo Resposta ativado"),
         }
         return True, labels[new_mode]
+
+    # 3b. Zero-token local MPRIS media control (never spends LLM tokens).
+    effective_media = is_system_audio_playing() if media_playing is None else bool(media_playing)
+    media_action = match_local_media_command(cleaned, media_playing=effective_media)
+    if media_action is not None:
+        media_ctl = mpris_control if media_fn is None else media_fn
+        if media_ctl(media_action):
+            label = (
+                _tr("Paused", "Vídeo pausado")
+                if media_action == "Pause"
+                else _tr("Playing", "Reproduzindo")
+            )
+            return True, label
 
     # 4. Ensure host daemon is online (and display selection completed).
     if not running:
@@ -2488,9 +2779,12 @@ def route_handsfree_transcript(
     settings: dict,
     dur_s: float = 0.0,
     send_fn=None,
+    media_playing: bool = False,
+    media_fn=None,
 ) -> tuple[str, str]:
-    """Route hands-free speech across 45s follow-up while filtering ambient chatter (0 tokens)."""
+    """Route hands-free speech with speaker-bleed shield, MPRIS media & 0-token filtering."""
     sender = send_or_steer if send_fn is None else send_fn
+    media_ctl = mpris_control if media_fn is None else media_fn
     followup_s = float(settings.get("followup_s", HF_DEFAULT_FOLLOWUP_S))
     router.observe_daemon(live_daemon, now, followup_s)
 
@@ -2498,6 +2792,85 @@ def route_handsfree_transcript(
     live_busy = live_d_state in ("thinking", "acting", "confirming")
     has_pending_apr = live_daemon.get("pending_approval") is not None
     wake_words = settings["wake_words"]
+
+    def _media_notice(action: str) -> str:
+        return (
+            _tr("Paused", "Vídeo pausado")
+            if action == "Pause"
+            else _tr("Playing", "Reproduzindo")
+        )
+
+    # Speaker-bleed shield: while system audio plays, require explicit local/media cmd or wake.
+    if media_playing:
+        if is_stop_command(cleaned):
+            router.followup_until = 0.0
+            router.question_until = 0.0
+            router.bare_wake_until = 0.0
+            if live_busy:
+                sender(cleaned, source="handsfree")
+            return "standby", _tr("Standby", "Em espera")
+        if (
+            is_clear_queue_command(cleaned)
+            or match_mode_switch(cleaned) is not None
+            or (has_pending_apr and match_confirm_reply(cleaned) is not None)
+        ):
+            ok, msg = sender(cleaned, source="handsfree")
+            if ok:
+                router.question_until = 0.0
+                router.bare_wake_until = 0.0
+                router.followup_until = now + followup_s
+            return ("active_bargein" if live_busy else router.idle_status(now)), (
+                msg if ok else ""
+            )
+
+        media_action = match_local_media_command(
+            cleaned, media_playing=True, wake_words=wake_words
+        )
+        if media_action is not None and media_ctl(media_action):
+            router.question_until = 0.0
+            router.bare_wake_until = 0.0
+            router.followup_until = now + followup_s
+            return (
+                ("active_bargein" if live_busy else router.idle_status(now)),
+                _media_notice(media_action),
+            )
+
+        matched, rem = match_wake_word(cleaned, wake_words)
+        if not matched:
+            matched, rem = find_embedded_wake_word(cleaned, wake_words)
+        if not matched:
+            print(
+                f"[{time.strftime('%H:%M:%S')}] ignored_media_bleed dur={dur_s:.2f}s",
+                flush=True,
+            )
+            return ("active_bargein" if live_busy else router.idle_status(now)), ""
+        if not rem:
+            router.bare_wake_until = now + HF_BARE_WAKE_S
+            router.followup_until = max(router.followup_until, now + followup_s)
+            return "followup", _tr("Yes, I'm listening!", "Sim, pode falar!")
+        rem_media = match_local_media_command(rem, media_playing=True, wake_words=wake_words)
+        if rem_media is not None and media_ctl(rem_media):
+            router.question_until = 0.0
+            router.bare_wake_until = 0.0
+            router.followup_until = now + followup_s
+            return (
+                ("active_bargein" if live_busy else router.idle_status(now)),
+                _media_notice(rem_media),
+            )
+        ok, msg = sender(
+            rem,
+            chained_from_recent=(was_midtask and not live_busy),
+            source="handsfree",
+        )
+        if ok:
+            router.question_until = 0.0
+            router.bare_wake_until = 0.0
+            router.followup_until = now + followup_s
+        return (
+            ("active_bargein" if live_busy else router.idle_status(now)),
+            (msg if ok else ""),
+        )
+
     matched, rem = match_wake_word(cleaned, wake_words)
 
     # Route 1: active task / mid-task barge-in.
@@ -2518,6 +2891,17 @@ def route_handsfree_transcript(
             router.followup_until = max(router.followup_until, now + followup_s)
             return "followup", _tr("Yes, I'm listening!", "Sim, pode falar!")
         cmd_text = rem if (matched and rem) else cleaned
+        media_action = match_local_media_command(
+            cmd_text, media_playing=False, wake_words=wake_words
+        )
+        if media_action is not None and media_ctl(media_action):
+            router.question_until = 0.0
+            router.bare_wake_until = 0.0
+            router.followup_until = now + followup_s
+            return (
+                ("active_bargein" if live_busy else router.idle_status(now)),
+                _media_notice(media_action),
+            )
         ok, msg = sender(
             cmd_text,
             chained_from_recent=(was_midtask and not live_busy),
@@ -2558,6 +2942,14 @@ def route_handsfree_transcript(
         cmd_text = rem if matched else cleaned
         if not cmd_text:
             return router.idle_status(now), ""
+        media_action = match_local_media_command(
+            cmd_text, media_playing=False, wake_words=wake_words
+        )
+        if media_action is not None and media_ctl(media_action):
+            router.question_until = 0.0
+            router.bare_wake_until = 0.0
+            router.followup_until = now + followup_s
+            return router.idle_status(now), _media_notice(media_action)
         ok, msg = sender(cmd_text, source="handsfree")
         if ok:
             router.question_until = 0.0
@@ -2576,6 +2968,12 @@ def route_handsfree_transcript(
         router.bare_wake_until = now + HF_BARE_WAKE_S
         router.followup_until = max(router.followup_until, now + followup_s)
         return "followup", _tr("Yes, I'm listening!", "Sim, pode falar!")
+    rem_media = match_local_media_command(rem, media_playing=False, wake_words=wake_words)
+    if rem_media is not None and media_ctl(rem_media):
+        router.question_until = 0.0
+        router.bare_wake_until = 0.0
+        router.followup_until = now + followup_s
+        return router.idle_status(now), _media_notice(rem_media)
     ok, msg = sender(rem, source="handsfree")
     if ok:
         router.question_until = 0.0
@@ -2691,6 +3089,7 @@ def run_handsfree_loop() -> int:
             now=time.monotonic(),
             settings=settings,
             dur_s=seg_dur,
+            media_playing=is_system_audio_playing(),
         )
         if msg:
             notice, notice_ts = msg, time.time()
@@ -2712,9 +3111,16 @@ def run_handsfree_loop() -> int:
                 offline_since = 0.0
 
             busy = d_state in ("thinking", "acting", "confirming")
+            media_playing = is_system_audio_playing()
             vad.hangover_ms = (
                 min(settings["pause_ms"], HF_BUSY_HANGOVER_MS) if busy else settings["pause_ms"]
             )
+            if media_playing:
+                vad.max_utterance_s = min(6.5, float(settings["max_seconds"]))
+                vad.margin_db = 13.0
+            else:
+                vad.max_utterance_s = min(HF_MAX_UTTERANCE_S, float(settings["max_seconds"]))
+                vad.margin_db = 10.5
             if vad.active and busy:
                 spoke_during_task = True
             router.observe_daemon(daemon, now, float(settings["followup_s"]))

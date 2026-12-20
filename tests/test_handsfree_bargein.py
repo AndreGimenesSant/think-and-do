@@ -787,3 +787,163 @@ class TestAmbientSpeechProtection:
             )
             is False
         )
+
+
+class TestSpeakerBleedShieldAndMpris:
+    def test_real_youtube_bleed_monologues_rejected(self):
+        wake_words = ["hey do", "think and do", "think"]
+        for sample in (
+            "risks does it bring? So with all of that being said, let's dig right in.",
+            "This video is sponsored by Gold",
+        ):
+            assert (
+                vf.is_addressed_to_agent(sample, wake_words=wake_words, lang="pt") is False
+            )
+            assert (
+                vf.is_addressed_to_agent(sample, wake_words=wake_words, lang="en") is False
+            )
+
+    def test_bleed_pause_rescue_uses_local_mpris_zero_tokens(self):
+        wake_words = ["hey do", "think and do", "think"]
+        settings = {"wake_word_enabled": True, "wake_words": wake_words, "followup_s": 45.0}
+        idle_snap = {"state": "idle", "last_phase": "completed", "expects_reply": False}
+
+        for sample in (
+            "I have to admit I'm almost pause your video. But I really like Omarchy, "
+            "but I can't bring myself to use it as my daily driver.",
+            "Pause the video. But there are multiple glaring issues that make it unusable "
+            "for me, and possibly you too.",
+        ):
+            assert vf.match_local_media_command(sample, media_playing=True) == "Pause"
+            sent: list[str] = []
+            media_calls: list[str] = []
+            router = vf.HandsFreeRouterState()
+            def _fake_send(txt: str, _s: list[str] = sent, **_kw: object) -> tuple[bool, str]:
+                _s.append(txt)
+                return True, "ok"
+
+            def _fake_media(method: str, _c: list[str] = media_calls) -> bool:
+                _c.append(method)
+                return True
+
+            status, _ = vf.route_handsfree_transcript(
+                router,
+                sample,
+                idle_snap,
+                was_midtask=False,
+                now=100.0,
+                settings=settings,
+                send_fn=_fake_send,
+                media_playing=True,
+                media_fn=_fake_media,
+            )
+            assert media_calls == ["Pause"]
+            assert sent == []
+            assert status == "followup"
+            assert router.followup_until == 145.0
+
+    def test_reidu_redu_aido_wake_aliases(self):
+        wake_words = ["hey do", "think and do", "think"]
+        assert vf.match_wake_word("Reidu, abra meu Gmail.", wake_words) == (
+            True,
+            "abra meu Gmail.",
+        )
+        assert vf.match_wake_word(
+            "Redu, abra também em outra aba o YouTube e procure um vídeo sobre Omarchy.",
+            wake_words,
+        ) == (
+            True,
+            "abra também em outra aba o YouTube e procure um vídeo sobre Omarchy.",
+        )
+        assert vf.match_wake_word("Aido, clique no primeiro vídeo", wake_words) == (
+            True,
+            "clique no primeiro vídeo",
+        )
+
+    def test_media_playing_requires_wake_word_or_local_cmd_and_supports_embedded_wake(self):
+        wake_words = ["hey do", "think and do", "think"]
+        settings = {"wake_word_enabled": True, "wake_words": wake_words, "followup_s": 45.0}
+        idle_snap = {"state": "idle", "last_phase": "completed", "expects_reply": False}
+
+        # While media plays, follow-up without wake word is blocked (0 tokens).
+        sent: list[str] = []
+        router = vf.HandsFreeRouterState(followup_until=200.0)
+        vf.route_handsfree_transcript(
+            router,
+            "rola a página pra baixo",
+            idle_snap,
+            was_midtask=False,
+            now=110.0,
+            settings=settings,
+            send_fn=lambda txt, **_kw: (sent.append(txt), (True, "ok"))[1],
+            media_playing=True,
+            media_fn=lambda _m: False,
+        )
+        assert sent == []
+
+        # Leading wake word passes while media plays.
+        vf.route_handsfree_transcript(
+            router,
+            "Hey Do, rola a página pra baixo",
+            idle_snap,
+            was_midtask=False,
+            now=112.0,
+            settings=settings,
+            send_fn=lambda txt, **_kw: (sent.append(txt), (True, "ok"))[1],
+            media_playing=True,
+            media_fn=lambda _m: False,
+        )
+        assert sent == ["rola a página pra baixo"]
+
+        # Embedded wake word after leading bleed slices cleanly.
+        vf.route_handsfree_transcript(
+            router,
+            "sponsored by gold Hey Do, rola a página pra baixo",
+            idle_snap,
+            was_midtask=False,
+            now=114.0,
+            settings=settings,
+            send_fn=lambda txt, **_kw: (sent.append(txt), (True, "ok"))[1],
+            media_playing=True,
+            media_fn=lambda _m: False,
+        )
+        assert sent == ["rola a página pra baixo", "rola a página pra baixo"]
+
+        # When media is NOT playing inside the 45s follow-up window, no wake word is needed.
+        vf.route_handsfree_transcript(
+            router,
+            "rola a página pra baixo",
+            idle_snap,
+            was_midtask=False,
+            now=120.0,
+            settings=settings,
+            send_fn=lambda txt, **_kw: (sent.append(txt), (True, "ok"))[1],
+            media_playing=False,
+            media_fn=lambda _m: False,
+        )
+        assert len(sent) == 3
+
+    def test_anti_monologue_clause_verb_and_lang_filter(self):
+        wake_words = ["hey do", "think and do", "think"]
+        # >24 words without wake word rejected.
+        long_text = " ".join(["conversa"] * 20 + ["abra", "o", "gmail", "agora", "por", "favor"])
+        assert vf.is_addressed_to_agent(long_text, wake_words=wake_words, lang="pt") is False
+        # Broad English verb buried in Portuguese mode ignored.
+        assert (
+            vf.is_addressed_to_agent(
+                "we should read this story tonight", wake_words=wake_words, lang="pt"
+            )
+            is False
+        )
+        # Verb buried past token 5 of a narration clause rejected.
+        assert (
+            vf.is_addressed_to_agent(
+                "ontem eu falei pro pessoal daqui abra a porta", wake_words=wake_words, lang="pt"
+            )
+            is False
+        )
+        # Explicit opener + verb passes.
+        assert (
+            vf.is_addressed_to_agent("e depois abra meu gmail", wake_words=wake_words, lang="pt")
+            is True
+        )
