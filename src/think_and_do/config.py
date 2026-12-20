@@ -131,7 +131,7 @@ class LoopConfig:
     max_seconds_drive: int = 120
     max_seconds_readonly: int = 90
     max_new_tabs: int = 1
-    verify_typing: bool = True
+    verify_typing: bool = False
     max_type_retries: int = 2
     max_identical_turns: int = 2
     max_tokens: int = 600
@@ -153,7 +153,7 @@ class VoiceConfig:
     pause_ms: int = 1200
     handsfree_wake_word: bool = True
     wake_words: tuple[str, ...] = DEFAULT_WAKE_WORDS
-    handsfree_followup_s: int = 18
+    handsfree_followup_s: int = 45
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,7 +384,7 @@ def _parse_loop(raw: Mapping[str, Any], *, strict: bool, collected: list[str]) -
             raw.get("max_seconds_readonly", 90), "loop.max_seconds_readonly", 10, 300
         ),
         max_new_tabs=_require_int(raw.get("max_new_tabs", 1), "loop.max_new_tabs", 0, 10),
-        verify_typing=_require_bool(raw.get("verify_typing", True), "loop.verify_typing"),
+        verify_typing=_require_bool(raw.get("verify_typing", False), "loop.verify_typing"),
         max_type_retries=_require_int(
             raw.get("max_type_retries", 2), "loop.max_type_retries", 0, 5
         ),
@@ -434,7 +434,7 @@ def _parse_voice(raw: Mapping[str, Any], *, strict: bool, collected: list[str]) 
     if handsfree_wake_word and not wake_words_list:
         raise ConfigError("voice.wake_words must not be empty when handsfree_wake_word is true")
     followup = _require_int(
-        raw.get("handsfree_followup_s", 18), "voice.handsfree_followup_s", 5, 60
+        raw.get("handsfree_followup_s", 45), "voice.handsfree_followup_s", 5, 180
     )
     return VoiceConfig(
         stt_backend=stt_backend,

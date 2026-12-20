@@ -76,8 +76,12 @@ def build_system_prompt(
             "Preserve exact text requested for `type`.",
             coord_rule,
             (
-                "Linux/Hyprland navigation: prefer `ctrl+l` for address bar, `ctrl+f` for find, "
-                "`ctrl+a` then `backspace` to replace text, and avoid destructive shell commands. "
+                "Linux/Hyprland navigation & fast batching: use `open \"https://...\"` directly "
+                "for websites instead of spending multiple turns opening a browser, tab, and URL. "
+                "Batch `click X Y` + `type \"query\"` + `press return` in the same turn, then stop "
+                "after navigation to verify and emit `done \"...\"` immediately once satisfied. "
+                "Prefer `ctrl+l` for address bar, `ctrl+f` for find, `ctrl+a` then `backspace` "
+                "to replace text, and avoid destructive shell commands. "
                 f"Reuse active tab; new tabs/windows capped at {max_new_tabs} unless requested."
             ),
             (
@@ -86,7 +90,10 @@ def build_system_prompt(
                 '`done "..."` immediately once satisfied and stop.'
             ),
             (
-                'Clarification & safety: if the target is ambiguous, ask briefly with `say "..."` '
+                'Clarification, ambient speech & safety: if the transcript is clearly ambient '
+                'room conversation with no request directed at the computer, emit `done ""` '
+                'silently instead of asking "What do you want me to do?" / "O que quer que eu '
+                'faça?". If a real computer target is ambiguous, ask briefly with `say "..."` '
                 "and stop instead of guessing. Never draw signatures/initials and never ask users "
                 "to enter passwords, PINs, OTPs, or recovery codes in overlays."
             ),

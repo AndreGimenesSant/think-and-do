@@ -293,7 +293,7 @@ max_turns_readonly = 6
 max_seconds_drive = 120
 max_seconds_readonly = 90
 max_new_tabs = 1
-verify_typing = true
+verify_typing = false
 max_type_retries = 2
 max_identical_turns = 2
 max_tokens = 600
@@ -310,7 +310,7 @@ max_seconds = 20
 pause_ms = 1200
 handsfree_wake_word = true
 wake_words = ["hey do", "think and do", "think"]
-handsfree_followup_s = 18
+handsfree_followup_s = 45
 
 [providers]
 codex_bin = ""

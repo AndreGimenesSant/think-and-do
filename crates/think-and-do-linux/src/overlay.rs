@@ -39,6 +39,8 @@ pub struct DesktopState {
     pub answer_card: String,
     pub last_error: String,
     pub error_code: String,
+    pub last_phase: String,
+    pub expects_reply: bool,
     pub steps_total: u32,
     pub pending_approval: Option<PendingApproval>,
     pub drawings: Vec<Value>,
@@ -61,6 +63,8 @@ impl DesktopState {
             answer_card: String::new(),
             last_error: String::new(),
             error_code: String::new(),
+            last_phase: String::new(),
+            expects_reply: false,
             steps_total: 0,
             pending_approval: None,
             drawings: Vec::new(),
@@ -128,8 +132,21 @@ impl OverlayStore {
         self.snapshot.answer_card.clear();
         self.snapshot.active_cursor = None;
         self.snapshot.pending_approval = None;
+        self.snapshot.last_phase = "started".to_string();
+        self.snapshot.expects_reply = false;
         self.snapshot.state = "thinking".to_string();
         self.snapshot.steps_total = 0;
+        self.mark_dirty();
+    }
+
+    pub fn set_step_cursor(&mut self, norm_x: f64, norm_y: f64, action: &str) {
+        self.cursor_seq += 1;
+        self.snapshot.active_cursor = Some(ActiveCursor {
+            x: norm_x.clamp(0.0, 1.0),
+            y: norm_y.clamp(0.0, 1.0),
+            action: action.to_string(),
+            seq: self.cursor_seq,
+        });
         self.mark_dirty();
     }
 
@@ -228,6 +245,8 @@ impl OverlayStore {
         match phase {
             "started" => {
                 self.snapshot.job_id = job_id.to_string();
+                self.snapshot.last_phase = phase.to_string();
+                self.snapshot.expects_reply = false;
                 self.snapshot.state = "thinking".to_string();
                 self.snapshot.last_error.clear();
                 self.snapshot.error_code.clear();
@@ -241,6 +260,8 @@ impl OverlayStore {
                         self.snapshot.job_id = new_id.to_string();
                     }
                 }
+                self.snapshot.last_phase = phase.to_string();
+                self.snapshot.expects_reply = false;
                 self.snapshot.pending_approval = None;
                 self.mark_dirty();
                 Some("replaced".to_string())
@@ -249,6 +270,8 @@ impl OverlayStore {
                 if let Some(sum) = body.get("summary").and_then(Value::as_str) {
                     self.snapshot.done_summary = sum.to_string();
                 }
+                self.snapshot.last_phase = phase.to_string();
+                self.snapshot.expects_reply = phase == "asked";
                 self.snapshot.state = "idle".to_string();
                 self.snapshot.label.clear();
                 self.snapshot.pending_approval = None;
@@ -266,6 +289,8 @@ impl OverlayStore {
                 if let Some(err) = body.get("error").and_then(Value::as_str) {
                     self.snapshot.last_error = err.to_string();
                 }
+                self.snapshot.last_phase = phase.to_string();
+                self.snapshot.expects_reply = false;
                 self.snapshot.state = "idle".to_string();
                 self.snapshot.label.clear();
                 self.snapshot.pending_approval = None;
@@ -352,6 +377,31 @@ mod tests {
         assert!(store.snapshot.answer_card.is_empty());
         assert!(store.snapshot.last_say.is_empty());
         assert!(store.snapshot.done_summary.is_empty());
+        assert!(store.snapshot.active_cursor.is_none());
+    }
+
+    #[test]
+    fn phase_expects_reply_and_step_cursor_tracking() {
+        let mut store = OverlayStore::new("drive");
+        store.on_submit("abra o youtube");
+        assert_eq!(store.snapshot.last_phase, "started");
+        assert!(!store.snapshot.expects_reply);
+
+        store.set_step_cursor(0.25, 0.75, "click");
+        let cur1 = store.snapshot.active_cursor.as_ref().unwrap();
+        assert_eq!((cur1.x, cur1.y, cur1.action.as_str(), cur1.seq), (0.25, 0.75, "click", 1));
+
+        store.set_step_cursor(1.5, -0.2, "drag");
+        let cur2 = store.snapshot.active_cursor.as_ref().unwrap();
+        assert_eq!((cur2.x, cur2.y, cur2.action.as_str(), cur2.seq), (1.0, 0.0, "drag", 2));
+
+        store.apply_job_state(&json!({"job_id": "j1", "phase": "asked", "summary": "Qual?"}));
+        assert_eq!(store.snapshot.last_phase, "asked");
+        assert!(store.snapshot.expects_reply);
+
+        store.apply_job_state(&json!({"job_id": "j2", "phase": "completed", "summary": "Pronto"}));
+        assert_eq!(store.snapshot.last_phase, "completed");
+        assert!(!store.snapshot.expects_reply);
         assert!(store.snapshot.active_cursor.is_none());
     }
 }

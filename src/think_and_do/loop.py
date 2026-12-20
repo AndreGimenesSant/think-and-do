@@ -211,6 +211,7 @@ class AgentLoop:
         change_scorer: Callable[[bytes, bytes], float] = frame_change_score,
         session_history: list[tuple[float, str, str]] | None = None,
         on_job_complete: Callable[[str, str], Awaitable[None]] | None = None,
+        post_action_settle_s: float | None = None,
     ) -> None:
         self.config = config
         self.provider = provider
@@ -220,6 +221,7 @@ class AgentLoop:
         self._change_scorer = change_scorer
         self._session_history = session_history if session_history is not None else []
         self._on_job_complete = on_job_complete
+        self._post_action_settle_s = post_action_settle_s
 
     async def run_job(
         self,
@@ -759,10 +761,31 @@ class AgentLoop:
                             skipped_mutating = True
                             feedback.append(f"step failed: {out.get('error_code')}")
 
+                    # Adaptive settle before requesting verification frame so we never
+                    # compare against a stale pre-render screenshot.
+                    if self._post_action_settle_s is not None:
+                        settle_s = max(0.0, self._post_action_settle_s)
+                    else:
+                        needs_long_settle = any(
+                            step["kind"] in ("launch_target", "open", "click")
+                            or (
+                                step["kind"] == "key_chord"
+                                and any(
+                                    str(k).lower() == "return"
+                                    for k in (step.get("args") or {}).get("keys", ())
+                                )
+                            )
+                            for step in approved_steps
+                        )
+                        settle_s = 0.28 if needs_long_settle else 0.10
+                    if settle_s > 0.0:
+                        await asyncio.sleep(settle_s)
+
+                    verify_after_ms = max(max_posted_ms, int(time.time() * 1000))
                     # Request fresh post-action frame and measure screen change.
                     await self.transport.request_frame(job_id, "verify")
                     post_frame = await self.transport.get_latest_frame(
-                        min_captured_ms=max_posted_ms,
+                        min_captured_ms=verify_after_ms,
                         timeout_s=self.config.app_response_timeout_s,
                     )
                     post_snap = self.transport.host_snapshot()

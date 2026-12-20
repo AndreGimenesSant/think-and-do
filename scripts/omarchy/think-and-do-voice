@@ -32,7 +32,7 @@ from pathlib import Path
 PROTOCOL_VERSION = 1
 APP_DIR_NAME = "think-and-do"
 MAX_VOICE_SECONDS = 20  # Hard cap protecting low-RAM / fanless GPU hardware.
-DEFAULT_VOICE_PAUSE_MS = 1200
+DEFAULT_VOICE_PAUSE_MS = 1350
 VOICE_NOISE_ESCAPE_MS = 900
 VOICE_IDLE_TIMEOUT_S = 10.0
 VOICE_MIN_UTTERANCE_S = 0.25
@@ -40,7 +40,10 @@ QUEUE_MAX_ITEMS = 6
 QUEUE_SETTLE_S = 0.4
 LOG_MAX_BYTES = 1024 * 1024
 HF_MAX_UTTERANCE_S = 15.0
-HF_BUSY_HANGOVER_MS = 850
+HF_BUSY_HANGOVER_MS = 680
+HF_QUESTION_REPLY_S = 15.0
+HF_BARE_WAKE_S = 12.0
+HF_DEFAULT_FOLLOWUP_S = 45.0
 HF_MIN_UTTERANCE_S = 0.25
 HF_RATE = 16000
 HF_CHUNK_MS = 30
@@ -530,11 +533,11 @@ def load_handsfree_settings(path: Path = CONFIG_PATH) -> dict:
         wake_words = [w.strip() for w in raw_words]
     else:
         wake_words = list(DEFAULT_WAKE_WORDS)
-    raw_follow = voice_tbl.get("handsfree_followup_s", 18.0)
+    raw_follow = voice_tbl.get("handsfree_followup_s", HF_DEFAULT_FOLLOWUP_S)
     try:
-        followup_s = max(5.0, min(60.0, float(raw_follow)))
+        followup_s = max(5.0, min(180.0, float(raw_follow)))
     except (TypeError, ValueError):
-        followup_s = 18.0
+        followup_s = HF_DEFAULT_FOLLOWUP_S
     return {
         "wake_word_enabled": wake_enabled,
         "wake_words": wake_words,
@@ -805,6 +808,359 @@ def classify_midtask_intent(text: str) -> str:
         if norm == p or norm.startswith(p + " "):
             return "queue"
     return "steer"
+
+
+_AMBIENT_FILLER_WORDS = frozenset(
+    {
+        "ah",
+        "hum",
+        "hmm",
+        "eh",
+        "tipo",
+        "nossa",
+        "caramba",
+        "legal",
+        "massa",
+        "top",
+        "boa",
+        "show",
+        "haha",
+        "kk",
+        "uau",
+        "wow",
+        "yeah",
+        "ok",
+        "okay",
+        "beleza",
+        "tranquilo",
+        "valeu",
+    }
+)
+
+_OTHER_PERSON_VOCATIVES = frozenset(
+    {
+        "amor",
+        "vida",
+        "querida",
+        "querido",
+        "esposa",
+        "marido",
+        "mae",
+        "pai",
+        "filho",
+        "filha",
+        "cara",
+        "mano",
+        "velho",
+        "amigo",
+        "galera",
+        "pessoal",
+        "gente",
+        "honey",
+        "babe",
+        "baby",
+        "darling",
+        "dude",
+        "bro",
+        "guys",
+    }
+)
+
+_OTHER_PERSON_PHRASES = ("meu bem",)
+
+_AMBIENT_COMMENT_PHRASES = (
+    "estou assistindo",
+    "to assistindo",
+    "campeonato",
+    "manobra",
+    "vamos jantar",
+    "vamos dormir",
+    "quer cafe",
+    "quer tomar cafe",
+    "quer comer",
+    "ta com fome",
+    "voce viu",
+    "ce viu",
+    "vou dormir",
+)
+
+_FOLLOWUP_STEER_PREFIXES = (
+    "e depois",
+    "depois",
+    "ai depois",
+    "em seguida",
+    "agora",
+    "tambem",
+    "nao",
+    "nao clica",
+    "espera",
+    "calma",
+    "opa",
+    "corrija",
+    "corrige",
+    "na verdade",
+    "em vez",
+    "ao inves",
+    "and then",
+    "after that",
+    "next",
+    "also",
+    "no",
+    "wait",
+    "hold on",
+    "actually",
+    "instead",
+)
+
+_DESKTOP_ACTION_VERBS = frozenset(
+    {
+        "abra",
+        "abre",
+        "abrir",
+        "fecha",
+        "feche",
+        "fechar",
+        "clica",
+        "clique",
+        "clicar",
+        "seleciona",
+        "selecione",
+        "selecionar",
+        "arrasta",
+        "arraste",
+        "digita",
+        "digite",
+        "digitar",
+        "escreve",
+        "escreva",
+        "escrever",
+        "apaga",
+        "apague",
+        "limpa",
+        "limpe",
+        "busca",
+        "busque",
+        "buscar",
+        "procura",
+        "procure",
+        "procurar",
+        "pesquisa",
+        "pesquise",
+        "pesquisar",
+        "rola",
+        "role",
+        "rolar",
+        "desce",
+        "desca",
+        "sobe",
+        "suba",
+        "volta",
+        "volte",
+        "avanca",
+        "vai",
+        "entra",
+        "entre",
+        "acessa",
+        "acesse",
+        "recarrega",
+        "atualiza",
+        "copia",
+        "copie",
+        "cola",
+        "cole",
+        "salva",
+        "salve",
+        "aperta",
+        "aperte",
+        "pressiona",
+        "pressione",
+        "envia",
+        "envie",
+        "toca",
+        "toque",
+        "pausa",
+        "pause",
+        "play",
+        "muta",
+        "minimiza",
+        "maximiza",
+        "muda",
+        "mude",
+        "troca",
+        "troque",
+        "alterna",
+        "mostra",
+        "mostre",
+        "ensina",
+        "explica",
+        "explique",
+        "responde",
+        "responda",
+        "resume",
+        "resuma",
+        "traduz",
+        "traduza",
+        "leia",
+        "open",
+        "close",
+        "click",
+        "select",
+        "drag",
+        "type",
+        "write",
+        "delete",
+        "clear",
+        "search",
+        "find",
+        "scroll",
+        "back",
+        "reload",
+        "refresh",
+        "copy",
+        "paste",
+        "save",
+        "press",
+        "submit",
+        "mute",
+        "switch",
+        "show",
+        "explain",
+        "answer",
+        "summarize",
+        "translate",
+        "read",
+    }
+)
+
+_UI_APP_NOUNS = frozenset(
+    {
+        "aba",
+        "abas",
+        "guia",
+        "janela",
+        "navegador",
+        "browser",
+        "barra",
+        "botao",
+        "menu",
+        "link",
+        "icone",
+        "campo",
+        "pagina",
+        "tela",
+        "cursor",
+        "arquivo",
+        "pasta",
+        "terminal",
+        "video",
+        "resultado",
+        "youtube",
+        "gmail",
+        "google",
+        "github",
+        "reaper",
+        "logic",
+        "spotify",
+        "tab",
+        "window",
+        "button",
+        "screen",
+        "page",
+        "file",
+        "folder",
+    }
+)
+
+_UI_DEICTIC_WORDS = frozenset(
+    {
+        "onde",
+        "como",
+        "qual",
+        "nessa",
+        "nesse",
+        "nesta",
+        "neste",
+        "primeiro",
+        "segundo",
+        "terceiro",
+        "fullscreen",
+        "where",
+        "how",
+        "which",
+        "what",
+        "this",
+        "first",
+        "second",
+    }
+)
+
+_UI_DEICTIC_PHRASES = ("o que", "tela cheia")
+
+
+def _contains_phrase(norm: str, phrase: str) -> bool:
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", norm))
+
+
+def is_addressed_to_agent(
+    text: str,
+    *,
+    wake_words: list[str] | None = None,
+    expects_reply: bool = False,
+    has_pending_approval: bool = False,
+) -> bool:
+    """0-token local classifier separating conversational follow-ups from ambient room chatter."""
+    cleaned = clean_transcript(text)
+    if not cleaned:
+        return False
+
+    # Step A: immediate pass for wake word, stop/queue/mode commands, and pending approvals.
+    if match_wake_word(cleaned, wake_words)[0]:
+        return True
+    if (
+        is_stop_command(cleaned)
+        or is_clear_queue_command(cleaned)
+        or match_mode_switch(cleaned) is not None
+    ):
+        return True
+    if has_pending_approval and match_confirm_reply(cleaned) is not None:
+        return True
+
+    norm = normalize_utterance(cleaned)
+    if not norm:
+        return False
+    words = norm.split()
+    tokens = set(words)
+
+    has_action_verb = bool(tokens & _DESKTOP_ACTION_VERBS)
+    has_ui_noun = bool(tokens & _UI_APP_NOUNS)
+
+    # Step B: strong rejection for human-human / ambient room chatter.
+    if not expects_reply and len(words) == 1 and words[0] in _AMBIENT_FILLER_WORDS:
+        return False
+    if (tokens & _OTHER_PERSON_VOCATIVES) or any(
+        _contains_phrase(norm, p) for p in _OTHER_PERSON_PHRASES
+    ):
+        return False
+    if (
+        not has_action_verb
+        and not has_ui_noun
+        and any(_contains_phrase(norm, p) for p in _AMBIENT_COMMENT_PHRASES)
+    ):
+        return False
+
+    # Step C: direct answer to agent's own question or bare wake word.
+    if expects_reply:
+        return True
+
+    # Step D: positive desktop/UI match required inside follow-up or busy window.
+    if any(norm == pfx or norm.startswith(pfx + " ") for pfx in _FOLLOWUP_STEER_PREFIXES):
+        return True
+    if has_action_verb:
+        return True
+    has_deictic = bool(tokens & _UI_DEICTIC_WORDS) or any(
+        _contains_phrase(norm, p) for p in _UI_DEICTIC_PHRASES
+    )
+    return has_ui_noun and has_deictic
 
 
 def build_chained_prompt(
@@ -1909,7 +2265,7 @@ def transcribe_wav(wav_path: Path) -> tuple[str | None, str | None]:
                     return None, str(err or _tr("No speech detected", "Nenhuma fala detectada"))
             except json.JSONDecodeError:
                 pass
-        time.sleep(0.08)
+        time.sleep(0.04)
     return None, _tr("Local transcription timed out", "Tempo esgotado na transcrição local")
 
 
@@ -1981,11 +2337,162 @@ def stop_handsfree() -> int:
     return 0
 
 
+@dataclass
+class HandsFreeRouterState:
+    """Tracks 45s conversational follow-up, question-reply, and bare-wake timers."""
+
+    prev_daemon_state: str = "idle"
+    last_say_seen: str = ""
+    followup_until: float = 0.0
+    question_until: float = 0.0
+    bare_wake_until: float = 0.0
+
+    def observe_daemon(self, daemon: dict, now: float, followup_s: float) -> None:
+        d_state = str(daemon.get("state") or "offline")
+        last_phase = str(daemon.get("last_phase") or "")
+        expects_reply = bool(daemon.get("expects_reply", False))
+
+        if self.prev_daemon_state in ("thinking", "acting", "confirming") and d_state == "idle":
+            if expects_reply or last_phase == "asked":
+                self.question_until = max(self.question_until, now + HF_QUESTION_REPLY_S)
+                self.followup_until = max(self.followup_until, now + followup_s)
+            elif last_phase == "completed":
+                self.question_until = 0.0
+                self.bare_wake_until = 0.0
+                self.followup_until = max(self.followup_until, now + followup_s)
+            else:
+                self.question_until = 0.0
+                self.bare_wake_until = 0.0
+
+        last_say = str(daemon.get("last_say") or "")
+        if last_say and last_say != self.last_say_seen and expects_reply:
+            self.last_say_seen = last_say
+            self.question_until = max(self.question_until, now + HF_QUESTION_REPLY_S)
+        elif last_say and not expects_reply:
+            self.last_say_seen = last_say
+
+        self.prev_daemon_state = d_state
+
+    def active_until(self) -> float:
+        return max(self.followup_until, self.question_until, self.bare_wake_until)
+
+    def followup_left(self, now: float) -> int:
+        return int(math.ceil(max(0.0, self.active_until() - now)))
+
+    def idle_status(self, now: float) -> str:
+        return "followup" if now < self.active_until() else "standby"
+
+
+def route_handsfree_transcript(
+    router: HandsFreeRouterState,
+    cleaned: str,
+    live_daemon: dict,
+    *,
+    was_midtask: bool,
+    now: float,
+    settings: dict,
+    dur_s: float = 0.0,
+    send_fn=None,
+) -> tuple[str, str]:
+    """Route hands-free speech across 45s follow-up while filtering ambient chatter (0 tokens)."""
+    sender = send_or_steer if send_fn is None else send_fn
+    followup_s = float(settings.get("followup_s", HF_DEFAULT_FOLLOWUP_S))
+    router.observe_daemon(live_daemon, now, followup_s)
+
+    live_d_state = str(live_daemon.get("state") or "idle")
+    live_busy = live_d_state in ("thinking", "acting", "confirming")
+    has_pending_apr = live_daemon.get("pending_approval") is not None
+    wake_words = settings["wake_words"]
+    matched, rem = match_wake_word(cleaned, wake_words)
+
+    # Route 1: active task / mid-task barge-in.
+    if live_busy or was_midtask:
+        if not is_addressed_to_agent(
+            cleaned,
+            wake_words=wake_words,
+            expects_reply=False,
+            has_pending_approval=has_pending_apr,
+        ):
+            print(
+                f"[{time.strftime('%H:%M:%S')}] ignored_ambient_midtask dur={dur_s:.2f}s",
+                flush=True,
+            )
+            return ("active_bargein" if live_busy else router.idle_status(now)), ""
+        if matched and not rem:
+            router.bare_wake_until = now + HF_BARE_WAKE_S
+            router.followup_until = max(router.followup_until, now + followup_s)
+            return "followup", _tr("Yes, I'm listening!", "Sim, pode falar!")
+        cmd_text = rem if (matched and rem) else cleaned
+        ok, msg = sender(
+            cmd_text,
+            chained_from_recent=(was_midtask and not live_busy),
+            source="handsfree",
+        )
+        if ok:
+            router.question_until = 0.0
+            router.bare_wake_until = 0.0
+            router.followup_until = now + followup_s
+        return (
+            ("active_bargein" if live_busy else router.idle_status(now)),
+            (msg if ok else ""),
+        )
+
+    # Route 2: conversational 45s follow-up / question-reply / bare-wake window.
+    if now < router.active_until() or not settings["wake_word_enabled"]:
+        if is_stop_command(cleaned):
+            router.followup_until = 0.0
+            router.question_until = 0.0
+            router.bare_wake_until = 0.0
+            return "standby", _tr("Standby", "Em espera")
+        in_direct_reply = now < router.question_until or now < router.bare_wake_until
+        if not is_addressed_to_agent(
+            cleaned,
+            wake_words=wake_words,
+            expects_reply=in_direct_reply,
+            has_pending_approval=has_pending_apr,
+        ):
+            print(
+                f"[{time.strftime('%H:%M:%S')}] ignored_ambient_followup dur={dur_s:.2f}s",
+                flush=True,
+            )
+            return router.idle_status(now), ""
+        if matched and not rem:
+            router.bare_wake_until = now + HF_BARE_WAKE_S
+            router.followup_until = max(router.followup_until, now + followup_s)
+            return "followup", _tr("Yes, I'm listening!", "Sim, pode falar!")
+        cmd_text = rem if matched else cleaned
+        if not cmd_text:
+            return router.idle_status(now), ""
+        ok, msg = sender(cmd_text, source="handsfree")
+        if ok:
+            router.question_until = 0.0
+            router.bare_wake_until = 0.0
+            router.followup_until = now + followup_s
+        return router.idle_status(now), (msg if ok else "")
+
+    # Route 3: cold standby — requires wake word.
+    print(
+        f"[{time.strftime('%H:%M:%S')}] standby dur={dur_s:.2f}s wake={matched}",
+        flush=True,
+    )
+    if not matched:
+        return "standby", ""
+    if not rem:
+        router.bare_wake_until = now + HF_BARE_WAKE_S
+        router.followup_until = max(router.followup_until, now + followup_s)
+        return "followup", _tr("Yes, I'm listening!", "Sim, pode falar!")
+    ok, msg = sender(rem, source="handsfree")
+    if ok:
+        router.question_until = 0.0
+        router.bare_wake_until = 0.0
+        router.followup_until = now + followup_s
+    return router.idle_status(now), (msg if ok else "")
+
+
 def run_handsfree_loop() -> int:
     _write_pid_0600(HF_PID_PATH, os.getpid())
     settings = load_handsfree_settings()
     wake_hint = _wake_hint(settings)
-    followup_s = settings["followup_s"]
     stop_flag = False
 
     def _on_signal(_signum, _frame):
@@ -2023,11 +2530,9 @@ def run_handsfree_loop() -> int:
         max_utterance_s=min(HF_MAX_UTTERANCE_S, float(settings["max_seconds"])),
     )
     pcm_buf = bytearray()
-    followup_until = 0.0
+    router = HandsFreeRouterState()
     last_transcribe_t = 0.0
-    prev_daemon_state = "idle"
     spoke_during_task = False
-    last_say_seen = ""
     notice = ""
     notice_ts = 0.0
     last_state_write = 0.0
@@ -2042,7 +2547,7 @@ def run_handsfree_loop() -> int:
         if not force and (now - last_state_write) < 0.2:
             return
         last_state_write = now
-        left = int(math.ceil(max(0.0, followup_until - now)))
+        left = router.followup_left(now)
         set_handsfree_state(
             True,
             status,
@@ -2073,14 +2578,7 @@ def run_handsfree_loop() -> int:
             )
             if vad.active and busy:
                 spoke_during_task = True
-            if prev_daemon_state in ("thinking", "acting", "confirming") and d_state == "idle":
-                say = daemon.get("last_say", "") or ""
-                followup_until = max(followup_until, now + followup_s + (10.0 if "?" in say else 0.0))
-            last_say = daemon.get("last_say", "") or ""
-            if last_say and last_say != last_say_seen and "?" in last_say:
-                last_say_seen = last_say
-                followup_until = max(followup_until, now + followup_s + 10.0)
-            prev_daemon_state = d_state
+            router.observe_daemon(daemon, now, float(settings["followup_s"]))
 
             if current_recorder_pid() is not None:
                 vad.reset()
@@ -2090,9 +2588,7 @@ def run_handsfree_loop() -> int:
 
             ready, _, _ = select.select([fd], [], [], 0.2)
             if not ready:
-                status = (
-                    "active_bargein" if busy else ("followup" if now < followup_until else "standby")
-                )
+                status = "active_bargein" if busy else router.idle_status(now)
                 publish(status)
                 continue
 
@@ -2116,9 +2612,7 @@ def run_handsfree_loop() -> int:
                         spoke_during_task = False
                         dur_s = len(audio_pcm) / 2.0 / HF_RATE
                         base = (
-                            "active_bargein"
-                            if busy
-                            else ("followup" if time.monotonic() < followup_until else "standby")
+                            "active_bargein" if busy else router.idle_status(time.monotonic())
                         )
                         if (
                             dur_s < HF_MIN_UTTERANCE_S
@@ -2152,84 +2646,21 @@ def run_handsfree_loop() -> int:
                             continue
 
                         live_daemon = read_json(DAEMON_STATE_PATH)
-                        live_d_state = live_daemon.get("state", "idle")
-                        live_busy = live_d_state in ("thinking", "acting", "confirming")
-                        now2 = time.monotonic()
-                        if (
-                            prev_daemon_state in ("thinking", "acting", "confirming")
-                            and live_d_state == "idle"
-                        ):
-                            say = live_daemon.get("last_say", "") or ""
-                            followup_until = max(
-                                followup_until, now2 + followup_s + (10.0 if "?" in say else 0.0)
-                            )
-                        prev_daemon_state = live_d_state
-
-                        if live_busy or was_midtask:
-                            matched, rem = match_wake_word(cleaned, settings["wake_words"])
-                            cmd_text = rem if (matched and rem) else cleaned
-                            ok, msg = send_or_steer(
-                                cmd_text,
-                                chained_from_recent=(was_midtask and not live_busy),
-                                source="handsfree",
-                            )
-                            if ok:
-                                followup_until = max(followup_until, now2 + followup_s)
-                                if msg:
-                                    notice, notice_ts = msg, time.time()
-                            publish("active_bargein" if live_busy else "followup", force=True)
-                            continue
-
-                        if now2 < followup_until or not settings["wake_word_enabled"]:
-                            if is_stop_command(cleaned):
-                                followup_until = 0.0
-                                notice, notice_ts = _tr("Standby", "Em espera"), time.time()
-                                publish("standby", force=True)
-                                continue
-                            matched, rem = match_wake_word(cleaned, settings["wake_words"])
-                            cmd_text = rem if matched else cleaned
-                            if matched and not cmd_text:
-                                followup_until = now2 + 15.0
-                                notice = _tr("Yes, I'm listening!", "Sim, pode falar!")
-                                notice_ts = time.time()
-                                publish("followup", force=True)
-                                continue
-                            if cmd_text:
-                                ok, msg = send_or_steer(cmd_text, source="handsfree")
-                                if ok:
-                                    followup_until = now2 + followup_s
-                                    if msg:
-                                        notice, notice_ts = msg, time.time()
-                            publish("followup", force=True)
-                            continue
-
-                        matched, rem = match_wake_word(cleaned, settings["wake_words"])
-                        print(
-                            f"[{time.strftime('%H:%M:%S')}] standby dur={dur_s:.2f}s wake={matched}",
-                            flush=True,
+                        next_status, msg = route_handsfree_transcript(
+                            router,
+                            cleaned,
+                            live_daemon,
+                            was_midtask=was_midtask,
+                            now=time.monotonic(),
+                            settings=settings,
+                            dur_s=dur_s,
                         )
-                        if not matched:
-                            publish("standby", force=True)
-                            continue
-                        if not rem:
-                            followup_until = now2 + 15.0
-                            notice = _tr("Yes, I'm listening!", "Sim, pode falar!")
-                            notice_ts = time.time()
-                            publish("followup", force=True)
-                            continue
-                        ok, msg = send_or_steer(rem, source="handsfree")
-                        if ok:
-                            followup_until = now2 + followup_s
-                            if msg:
-                                notice, notice_ts = msg, time.time()
-                        publish("followup", force=True)
+                        if msg:
+                            notice, notice_ts = msg, time.time()
+                        publish(next_status, force=True)
 
             if not vad.active:
-                status = (
-                    "active_bargein"
-                    if busy
-                    else ("followup" if time.monotonic() < followup_until else "standby")
-                )
+                status = "active_bargein" if busy else router.idle_status(time.monotonic())
                 publish(status)
     finally:
         if rec.poll() is None:

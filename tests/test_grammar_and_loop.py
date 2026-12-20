@@ -185,10 +185,36 @@ def test_loop_splits_type_return_and_caps_typo_retries(tmp_path: Path) -> None:
         transport=tr,
         safety=SafetyPolicy(),
         actor_lock_factory=lambda: ActorLock(tmp_path / "acting.lock"),
+        post_action_settle_s=0.0,
     )
     res = asyncio.run(loop.run_job(job_id="j_type", prompt="search", mode="drive"))
     assert len(tr.batches[0]) == 1 and tr.batches[0][0]["kind"] == "type_text"
     assert res.phase == "stuck" and res.error_code == ErrorCode.LOOP_DETECTED.value
+
+
+def test_default_verify_typing_false_batches_click_type_return(tmp_path: Path) -> None:
+    cfg = load_config_from_mapping({}, env={})
+    assert cfg.loop.verify_typing is False
+    frames = [_make_jpeg(10), _make_jpeg(90)]
+    provider = FakePlanAdapter(
+        turns=[
+            ['click 200 100\ntype "linux kernel"\npress return'],
+            ['done "searched"'],
+        ]
+    )
+    tr = _FakeTransport(frames)
+    loop = AgentLoop(
+        config=cfg,
+        provider=provider,
+        transport=tr,
+        safety=SafetyPolicy(),
+        actor_lock_factory=lambda: ActorLock(tmp_path / "fast.lock"),
+        post_action_settle_s=0.0,
+    )
+    res = asyncio.run(loop.run_job(job_id="j_fast", prompt="search linux", mode="drive"))
+    assert res.phase == "completed"
+    assert len(tr.batches) == 1
+    assert [s["kind"] for s in tr.batches[0]] == ["click", "type_text", "key_chord"]
 
 
 def test_loop_tab_cap_repeat_cycle_and_changing_scroll(tmp_path: Path) -> None:
@@ -202,6 +228,7 @@ def test_loop_tab_cap_repeat_cycle_and_changing_scroll(tmp_path: Path) -> None:
         transport=tr_tab,
         safety=SafetyPolicy(),
         actor_lock_factory=lambda: ActorLock(tmp_path / "l1.lock"),
+        post_action_settle_s=0.0,
     )
     res_tab = asyncio.run(loop_tab.run_job(job_id="j_tab", prompt="open gmail", mode="drive"))
     assert ErrorCode.TAB_LIMIT_REACHED in tr_tab.faults
@@ -217,6 +244,7 @@ def test_loop_tab_cap_repeat_cycle_and_changing_scroll(tmp_path: Path) -> None:
         transport=tr_rep,
         safety=SafetyPolicy(),
         actor_lock_factory=lambda: ActorLock(tmp_path / "l2.lock"),
+        post_action_settle_s=0.0,
     )
     res_rep = asyncio.run(loop_rep.run_job(job_id="j_rep", prompt="click", mode="drive"))
     assert res_rep.phase == "stuck" and res_rep.error_code == ErrorCode.LOOP_DETECTED.value
@@ -239,6 +267,7 @@ def test_loop_tab_cap_repeat_cycle_and_changing_scroll(tmp_path: Path) -> None:
         transport=tr_scr,
         safety=SafetyPolicy(),
         actor_lock_factory=lambda: ActorLock(tmp_path / "l3.lock"),
+        post_action_settle_s=0.0,
     )
     res_scr = asyncio.run(loop_scr.run_job(job_id="j_scr", prompt="scroll", mode="drive"))
     assert res_scr.phase == "completed"
@@ -254,6 +283,7 @@ def test_loop_tab_cap_repeat_cycle_and_changing_scroll(tmp_path: Path) -> None:
         transport=tr_cyc,
         safety=SafetyPolicy(),
         actor_lock_factory=lambda: ActorLock(tmp_path / "l4.lock"),
+        post_action_settle_s=0.0,
     )
     res_cyc = asyncio.run(loop_cyc.run_job(job_id="j_cyc", prompt="toggle", mode="drive"))
     assert res_cyc.phase == "stuck" and res_cyc.error_code == ErrorCode.LOOP_DETECTED.value
@@ -275,6 +305,7 @@ def test_loop_done_gate_asked_readonly_and_quota(tmp_path: Path) -> None:
             transport=tr_done,
             safety=SafetyPolicy(),
             actor_lock_factory=lambda: ActorLock(tmp_path / "l5.lock"),
+            post_action_settle_s=0.0,
         ).run_job(job_id="j_done", prompt="check", mode="drive")
     )
     assert res_done.phase == "completed" and res_done.turns == 2

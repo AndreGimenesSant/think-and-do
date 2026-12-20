@@ -568,3 +568,162 @@ class TestSteerQueueAndControlSock:
             assert vf.read_queue() == []
         finally:
             srv.close()
+
+
+class TestAmbientSpeechProtection:
+    def test_45s_followup_allows_commands_and_blocks_ambient_without_renew(self):
+        sent: list[tuple[str, bool]] = []
+
+        def fake_send(text: str, *, chained_from_recent: bool = False, source: str = "voice"):
+            del source
+            sent.append((text, chained_from_recent))
+            return True, "ok"
+
+        settings = {
+            "wake_word_enabled": True,
+            "wake_words": ["hey do", "think and do", "think"],
+            "followup_s": 45.0,
+        }
+        router = vf.HandsFreeRouterState(prev_daemon_state="acting")
+        completed_snap = {
+            "state": "idle",
+            "last_phase": "completed",
+            "expects_reply": False,
+            "last_say": "Pronto.",
+            "pending_approval": None,
+        }
+        router.observe_daemon(completed_snap, 100.0, 45.0)
+        assert router.followup_until == 145.0
+        assert router.question_until == 0.0
+        assert router.bare_wake_until == 0.0
+        assert router.idle_status(105.0) == "followup"
+
+        # Ambient chatter inside 45s window -> ignored (0 tokens) and does NOT renew followup_until.
+        for ambient in (
+            "amor, olha essa manobra no campeonato de skate",
+            "eu estou assistindo o campeonato de skate com minha esposa",
+            "você quer tomar café?",
+            "nossa que manobra absurda",
+        ):
+            status, _ = vf.route_handsfree_transcript(
+                router,
+                ambient,
+                completed_snap,
+                was_midtask=False,
+                now=110.0,
+                settings=settings,
+                send_fn=fake_send,
+            )
+            assert status == "followup"
+        assert sent == []
+        assert router.followup_until == 145.0
+
+        # Real commands inside 45s window pass WITHOUT "Hey Do" and renew followup_until.
+        for cmd in (
+            "rola a página pra baixo",
+            "clica no segundo vídeo",
+            "abre uma nova aba no meu gmail",
+            "onde fica o botão de gravar nessa tela?",
+        ):
+            assert vf.is_addressed_to_agent(cmd, wake_words=settings["wake_words"]) is True
+
+        status, _ = vf.route_handsfree_transcript(
+            router,
+            "clica no segundo vídeo",
+            completed_snap,
+            was_midtask=False,
+            now=120.0,
+            settings=settings,
+            send_fn=fake_send,
+        )
+        assert status == "followup"
+        assert sent == [("clica no segundo vídeo", False)]
+        assert router.followup_until == 165.0
+
+    def test_expects_reply_allows_short_answers_but_rejects_other_person_vocative(self):
+        wake_words = ["hey do", "think and do", "think"]
+        assert (
+            vf.is_addressed_to_agent("o segundo", wake_words=wake_words, expects_reply=True)
+            is True
+        )
+        assert (
+            vf.is_addressed_to_agent("o da esquerda", wake_words=wake_words, expects_reply=True)
+            is True
+        )
+        assert (
+            vf.is_addressed_to_agent(
+                "amor, olha isso aqui", wake_words=wake_words, expects_reply=True
+            )
+            is False
+        )
+        assert (
+            vf.is_addressed_to_agent("o segundo", wake_words=wake_words, expects_reply=False)
+            is False
+        )
+        assert (
+            vf.is_addressed_to_agent("nossa", wake_words=wake_words, expects_reply=False) is False
+        )
+
+        sent: list[str] = []
+        settings = {"wake_word_enabled": True, "wake_words": wake_words, "followup_s": 45.0}
+        router = vf.HandsFreeRouterState(prev_daemon_state="thinking")
+        asked_snap = {
+            "state": "idle",
+            "last_phase": "asked",
+            "expects_reply": True,
+            "last_say": "Qual vídeo você quer abrir?",
+            "pending_approval": None,
+        }
+        router.observe_daemon(asked_snap, 50.0, 45.0)
+        assert router.question_until == 65.0
+        assert router.followup_until == 95.0
+
+        status, _ = vf.route_handsfree_transcript(
+            router,
+            "o segundo",
+            asked_snap,
+            was_midtask=False,
+            now=55.0,
+            settings=settings,
+            send_fn=lambda txt, **_kw: (sent.append(txt), (True, "ok"))[1],
+        )
+        assert status == "followup"
+        assert sent == ["o segundo"]
+        assert router.question_until == 0.0
+        assert router.bare_wake_until == 0.0
+        assert router.followup_until == 100.0
+
+    def test_busy_mode_drops_ambient_and_passes_commands_and_approvals(self):
+        wake_words = ["hey do", "think and do", "think"]
+        for ambient in (
+            "amor, olha essa manobra no campeonato de skate",
+            "eu estou assistindo o campeonato de skate com minha esposa",
+            "você quer tomar café?",
+            "nossa que manobra absurda",
+        ):
+            assert (
+                vf.is_addressed_to_agent(ambient, wake_words=wake_words, expects_reply=False)
+                is False
+            )
+
+        assert (
+            vf.is_addressed_to_agent(
+                "permitir", wake_words=wake_words, has_pending_approval=True
+            )
+            is True
+        )
+        assert vf.is_addressed_to_agent("para", wake_words=wake_words) is True
+
+        sent: list[str] = []
+        router = vf.HandsFreeRouterState(prev_daemon_state="acting")
+        status, _ = vf.route_handsfree_transcript(
+            router,
+            "nossa que manobra absurda",
+            {"state": "acting", "last_phase": "started", "expects_reply": False},
+            was_midtask=True,
+            now=10.0,
+            settings={"wake_word_enabled": True, "wake_words": wake_words, "followup_s": 45.0},
+            send_fn=lambda txt, **_kw: (sent.append(txt), (True, "ok"))[1],
+        )
+        assert status == "active_bargein"
+        assert sent == []

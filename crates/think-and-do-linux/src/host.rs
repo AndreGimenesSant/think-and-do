@@ -997,6 +997,8 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
                         let handle_res = handle_engine_message(
                             env,
                             args,
+                            ui_lang,
+                            &paths.desktop_json,
                             eng,
                             b,
                             &mut overlay,
@@ -1407,6 +1409,8 @@ fn handle_control_request(
 fn handle_engine_message(
     env: Envelope,
     args: &CliArgs,
+    ui_lang: &str,
+    desktop_json: &std::path::Path,
     eng: &mut EngineConn,
     backends: &mut HostBackends,
     overlay: &mut OverlayStore,
@@ -1469,6 +1473,11 @@ fn handle_engine_message(
         "assistant_note" => {
             if let Some(text) = env.body.get("text").and_then(Value::as_str) {
                 overlay.snapshot.last_say = text.to_string();
+                overlay.snapshot.expects_reply = env
+                    .body
+                    .get("expects_reply")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 overlay.mark_dirty();
                 if let Some(ref mut w) = waiter {
                     w.notes.push(text.to_string());
@@ -1525,7 +1534,50 @@ fn handle_engine_message(
                 width: backends.stream_bounds.width,
                 height: backends.stream_bounds.height,
             };
+            let mut prev_step_kind: Option<&str> = None;
+            let fw = batch.frame_size[0].max(1) as f64;
+            let fh = batch.frame_size[1].max(1) as f64;
             for step in &batch.steps {
+                if let Some((px, py)) = step
+                    .args
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .zip(step.args.get("y").and_then(Value::as_f64))
+                    .or_else(|| {
+                        step.args
+                            .get("x1")
+                            .and_then(Value::as_f64)
+                            .zip(step.args.get("y1").and_then(Value::as_f64))
+                    })
+                {
+                    overlay.set_step_cursor(px / fw, py / fh, &step.kind);
+                }
+                let pt = ui_lang == "pt";
+                let step_label = match step.kind.as_str() {
+                    "click" => Some(if pt { "Clicando..." } else { "Clicking..." }),
+                    "type" | "type_text" => Some(if pt { "Digitando..." } else { "Typing..." }),
+                    "key_chord" => Some(if pt { "Atalho..." } else { "Shortcut..." }),
+                    "scroll" => Some(if pt { "Rolando..." } else { "Scrolling..." }),
+                    "open" | "launch_target" => Some(if pt { "Abrindo..." } else { "Opening..." }),
+                    "drag" => Some(if pt { "Arrastando..." } else { "Dragging..." }),
+                    _ => None,
+                };
+                if let Some(lbl) = step_label {
+                    overlay.snapshot.label = lbl.to_string();
+                }
+                overlay.mark_dirty();
+                let _ = overlay.flush(desktop_json);
+
+                // Brief focus-settle delay after click/shortcut before typing so search bars
+                // never drop leading characters.
+                if !args.fake
+                    && matches!(step.kind.as_str(), "type" | "type_text")
+                    && matches!(prev_step_kind, Some("click" | "key_chord"))
+                {
+                    thread::sleep(Duration::from_millis(65));
+                }
+                prev_step_kind = Some(step.kind.as_str());
+
                 let t0 = Instant::now();
                 let res = backends.input.execute_step(
                     step,
