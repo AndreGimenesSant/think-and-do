@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python (lint & tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package and dev dependencies
+        run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+
+      - name: Lint Python
+        run: ruff check src tests
+
+      - name: Run Python tests
+        run: pytest -q
+
+  shell:
+    name: Shell syntax checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Omarchy shell scripts
+        run: |
+          if compgen -G "scripts/omarchy/*.sh" > /dev/null; then
+            bash -n scripts/omarchy/*.sh
+          else
+            echo "No scripts/omarchy/*.sh files present yet."
+          fi
+
+  rust:
+    name: Rust host crate tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install PipeWire build dependencies
+        run: |
+          if [ -f crates/think-and-do-linux/Cargo.toml ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev pkg-config clang
+          fi
+
+      - name: Test Rust host crate
+        run: |
+          if [ -f crates/think-and-do-linux/Cargo.toml ]; then
+            cargo test --manifest-path crates/think-and-do-linux/Cargo.toml -j2
+          else
+            echo "crates/think-and-do-linux/Cargo.toml not present yet."
+          fi

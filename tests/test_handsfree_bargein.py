@@ -1,0 +1,570 @@
+"""Tests for hands-free VAD, wake words, stop/approve/mode, queue, and control.sock."""
+
+from __future__ import annotations
+
+import array
+import importlib.machinery
+import importlib.util
+import json
+import math
+import socket
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from think_and_do.config import load_config
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+VOICE_SCRIPT = REPO_ROOT / "scripts" / "omarchy" / "think-and-do-voice"
+
+
+def _load_voice_module():
+    loader = importlib.machinery.SourceFileLoader("think_and_do_voice_mod", str(VOICE_SCRIPT))
+    spec = importlib.util.spec_from_loader("think_and_do_voice_mod", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+vf = _load_voice_module()
+
+
+def _tone_pcm(duration_ms: int, amplitude: int = 8000, rate: int = 16000) -> bytes:
+    n = int(rate * duration_ms / 1000)
+    samples = array.array(
+        "h",
+        [int(amplitude * math.sin(2.0 * math.pi * 440.0 * i / rate)) for i in range(n)],
+    )
+    return samples.tobytes()
+
+
+def _silence_pcm(duration_ms: int, rate: int = 16000) -> bytes:
+    return b"\x00\x00" * int(rate * duration_ms / 1000)
+
+
+class _MockControlServer:
+    """Minimal AF_UNIX NDJSON server speaking `tad.ipc/1` control ops."""
+
+    def __init__(self, handler=None) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="tad_ctrl_")
+        self.dir = Path(self._tmpdir.name)
+        self.sock_path = self.dir / "control.sock"
+        self.requests: list[dict] = []
+        self._handler = handler
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(str(self.sock_path))
+        self._sock.listen(8)
+        self._sock.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                line = buf.split(b"\n", 1)[0]
+                if not line:
+                    continue
+                req = json.loads(line.decode("utf-8"))
+                self.requests.append(req)
+                if self._handler is not None:
+                    reply = self._handler(req)
+                else:
+                    reply = {"v": 1, "ok": True, "error_code": None, "error": None}
+                conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+
+    def close(self) -> None:
+        self._stop.set()
+        self._sock.close()
+        self._thread.join(timeout=2.0)
+        self._tmpdir.cleanup()
+
+
+def _patch_runtime(monkeypatch, tmp_path: Path, sock_path: Path) -> dict[str, Path]:
+    paths = {
+        "daemon": tmp_path / "desktop.json",
+        "voice": tmp_path / "voice.json",
+        "hf": tmp_path / "handsfree.json",
+        "queue": tmp_path / "queue.json",
+        "queue_lock": tmp_path / "queue.lock",
+        "logs": tmp_path / "logs",
+    }
+    monkeypatch.setattr(vf, "RUNTIME_DIR", tmp_path)
+    monkeypatch.setattr(vf, "SOCK_PATH", sock_path)
+    monkeypatch.setattr(vf, "DAEMON_STATE_PATH", paths["daemon"])
+    monkeypatch.setattr(vf, "VOICE_STATE_PATH", paths["voice"])
+    monkeypatch.setattr(vf, "HF_STATE_PATH", paths["hf"])
+    monkeypatch.setattr(vf, "QUEUE_PATH", paths["queue"])
+    monkeypatch.setattr(vf, "QUEUE_LOCK_PATH", paths["queue_lock"])
+    monkeypatch.setattr(vf, "LOGS_DIR", paths["logs"])
+    monkeypatch.setattr(vf, "detect_lang", lambda path=vf.CONFIG_PATH: "pt")
+    monkeypatch.setattr(vf, "ensure_queue_watcher", lambda: None)
+    monkeypatch.setattr(vf, "stop_queue_watcher", lambda: None)
+    return paths
+
+
+class TestWakeWordMatching:
+    @pytest.mark.parametrize(
+        "utterance,expected",
+        [
+            ("Hey Do, abre o YouTube", (True, "abre o YouTube")),
+            ("Ei, dou. Abre o terminal", (True, "Abre o terminal")),
+            ("Hey, Doe, open files", (True, "open files")),
+            ("Eidu, pausa o vídeo", (True, "pausa o vídeo")),
+            ("Rei dô, busca o documento", (True, "busca o documento")),
+            ("e ai du, fecha essa aba", (True, "fecha essa aba")),
+            ("hey-do scroll down", (True, "scroll down")),
+            ("Ei Du, pausa o vídeo", (True, "pausa o vídeo")),
+            ("Think and Do, open Gmail", (True, "open Gmail")),
+            ("Hey Think, scroll down", (True, "scroll down")),
+            ("Hey Do", (True, "")),
+            ("Ei Do!", (True, "")),
+            ("Tink and Do, abre as configurações", (True, "abre as configurações")),
+        ],
+    )
+    def test_matches_fuzzy_hey_do_and_strips_wake_word(self, utterance, expected):
+        assert vf.match_wake_word(utterance) == expected
+
+    @pytest.mark.parametrize(
+        "utterance",
+        [
+            "Do que você está falando?",
+            "Do you want coffee?",
+            "Do nothing",
+            "I'm thinking about lunch",
+            "Oi amor, já vai dormir?",
+            "Vou assistir um vídeo no YouTube",
+            "[BLANK_AUDIO]",
+            "(music)",
+        ],
+    )
+    def test_rejects_bare_do_and_casual_speech(self, utterance):
+        assert vf.match_wake_word(utterance) == (False, "")
+
+    def test_custom_wake_words(self):
+        assert vf.match_wake_word("Hey Jarvis, open terminal", ["jarvis"]) == (
+            True,
+            "open terminal",
+        )
+        assert vf.match_wake_word("Hey Do, open terminal", ["jarvis"]) == (False, "")
+
+
+class TestStopApproveAndMode:
+    @pytest.mark.parametrize(
+        "phrase",
+        [
+            "Stop",
+            "Please stop",
+            "Stop stop stop",
+            "Never mind",
+            "Para!",
+            "Pode parar",
+            "Para, para!",
+            "Cancela",
+            "Cancelar",
+            "Chega",
+            "Para por favor",
+            "Alto",
+            "Arrête",
+            "Stopp",
+            "Стоп",
+            "止めて",
+            "停止",
+            "멈춰",
+            "रुको",
+            "إلغاء",
+        ],
+    )
+    def test_multilingual_stop_phrases(self, phrase):
+        assert vf.is_stop_command(phrase) is True
+
+    @pytest.mark.parametrize(
+        "phrase",
+        [
+            "Para o vídeo do YouTube",
+            "Stop the timer",
+            "Cancela o pedido no carrinho",
+            "Do you want to stop later?",
+        ],
+    )
+    def test_real_tasks_are_not_bare_stops(self, phrase):
+        assert vf.is_stop_command(phrase) is False
+
+    def test_approve_replies(self):
+        assert vf.match_confirm_reply("Sim!") is True
+        assert vf.match_confirm_reply("Permitir") is True
+        assert vf.match_confirm_reply("Allow") is True
+        assert vf.match_confirm_reply("Não") is False
+        assert vf.match_confirm_reply("Negar") is False
+        assert vf.match_confirm_reply("Deny") is False
+        assert vf.match_confirm_reply("Abre o Gmail") is None
+
+    def test_three_mode_switches(self):
+        assert vf.match_mode_switch("Modo guia") == "guide"
+        assert vf.match_mode_switch("Muda pro modo guia") == "guide"
+        assert vf.match_mode_switch("Guide mode") == "guide"
+        assert vf.match_mode_switch("Modo drive") == "drive"
+        assert vf.match_mode_switch("Switch to drive mode") == "drive"
+        assert vf.match_mode_switch("Answer mode") == "answer"
+        assert vf.match_mode_switch("Switch to answer") == "answer"
+        assert vf.match_mode_switch("Modo resposta") == "answer"
+        assert vf.match_mode_switch("Abre o navegador") is None
+
+
+class TestEnergyVAD:
+    def test_silence_emits_nothing(self):
+        vad = vf.EnergyVAD()
+        events = []
+        for _ in range(30):
+            events.extend(vad.feed(_silence_pcm(30)))
+        assert events == []
+
+    def test_speech_then_hangover_emits_start_and_end(self):
+        vad = vf.EnergyVAD()
+        events = []
+        for _ in range(15):
+            events.extend(vad.feed(_tone_pcm(30)))
+        for _ in range(35):
+            events.extend(vad.feed(_silence_pcm(30)))
+        assert [k for k, _ in events] == ["start", "end"]
+        assert len(events[1][1]) / 2 / 16000 >= 0.4
+
+    def test_single_shot_ignores_short_pause_and_closes_on_final_pause(self):
+        vad = vf.EnergyVAD(
+            margin_db=11.0,
+            min_db=-43.0,
+            start_ms=90,
+            hangover_ms=vf.DEFAULT_VOICE_PAUSE_MS,
+        )
+        events = []
+        for _ in range(12):
+            events.extend(vad.feed(_tone_pcm(30)))
+        for _ in range(20):
+            events.extend(vad.feed(_silence_pcm(30)))
+        assert [k for k, _ in events] == ["start"]
+        for _ in range(12):
+            events.extend(vad.feed(_tone_pcm(30)))
+        for _ in range(45):
+            events.extend(vad.feed(_silence_pcm(30)))
+        assert [k for k, _ in events] == ["start", "end"]
+
+    def test_extract_voice_once_pcm_rejects_silence_and_keeps_speech(self):
+        vad = vf.EnergyVAD()
+        assert vf._extract_voice_once_pcm(vad, _silence_pcm(600)) is None
+        speech = _tone_pcm(500)
+        assert vf._extract_voice_once_pcm(vad, speech) == speech
+
+
+class TestCombinedStateAndConfig:
+    def test_combined_state_separates_recording_and_exposes_tad_ipc_fields(
+        self, tmp_path, monkeypatch
+    ):
+        srv = _MockControlServer()
+        try:
+            paths = _patch_runtime(monkeypatch, tmp_path, srv.sock_path)
+            pending = {
+                "approval_id": "apr_42",
+                "job_id": "job_1",
+                "step_summary": "Close browser tab",
+                "risk_category": "close_quit",
+                "expires_s": 30,
+            }
+            paths["daemon"].write_text(
+                json.dumps(
+                    {
+                        "state": "idle",
+                        "mode": "answer",
+                        "error_code": "provider_quota_exceeded",
+                        "steps_total": 7,
+                        "pending_approval": pending,
+                    }
+                )
+            )
+            paths["voice"].write_text(
+                json.dumps({"phase": "transcribing", "recording": False, "speaking": False})
+            )
+            monkeypatch.setattr(vf, "current_recorder_pid", lambda: 12345)
+            monkeypatch.setattr(vf, "current_handsfree_pid", lambda: None)
+
+            st = vf.combined_state()
+            assert st["state"] == "transcribing"
+            assert st["mode"] == "answer"
+            assert st["recording"] is False
+            assert st["speaking"] is False
+            assert st["error_code"] == "provider_quota_exceeded"
+            assert st["steps_total"] == 7
+            assert st["pending_approval"] == pending
+
+            paths["voice"].write_text(
+                json.dumps({"phase": "listening", "recording": True, "speaking": True})
+            )
+            st2 = vf.combined_state()
+            assert st2["state"] == "listening"
+            assert st2["recording"] is True
+            assert st2["speaking"] is True
+        finally:
+            srv.close()
+
+    def test_trimmed_voice_toml_schema_and_20s_hard_cap(self, tmp_path):
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            'provider = ""\n'
+            'language = "pt-BR"\n'
+            "\n"
+            "[voice]\n"
+            'stt_backend = "none"\n'
+            "max_seconds = 99\n"
+            "pause_ms = 1500\n"
+            "handsfree_wake_word = true\n"
+            'wake_words = ["hey do", "think"]\n'
+            "handsfree_followup_s = 20\n"
+        )
+        vs = vf.load_voice_settings(cfg_file)
+        assert vs["stt_backend"] == "none"
+        assert vs["max_seconds"] == 20
+        assert vs["pause_ms"] == 1500
+        assert vs["handsfree_pause_ms"] == 1300
+
+        hf = vf.load_handsfree_settings(cfg_file)
+        assert hf["wake_word_enabled"] is True
+        assert hf["wake_words"] == ["hey do", "think"]
+        assert hf["followup_s"] == 20.0
+        assert hf["max_seconds"] == 20
+        assert vf.detect_lang(cfg_file) == "pt"
+
+        cfg_valid = tmp_path / "config_valid.toml"
+        cfg_valid.write_text(
+            'provider = ""\n'
+            'language = "pt-BR"\n'
+            "\n"
+            "[voice]\n"
+            'stt_backend = "none"\n'
+            "max_seconds = 20\n"
+            "pause_ms = 1500\n"
+            "handsfree_wake_word = true\n"
+            'wake_words = ["hey do", "think"]\n'
+            "handsfree_followup_s = 20\n"
+        )
+        loaded = load_config(str(cfg_valid))
+        assert loaded.voice.stt_backend == "none"
+        assert loaded.voice.max_seconds == 20
+        assert loaded.voice.pause_ms == 1500
+        assert loaded.voice.wake_words == ("hey do", "think")
+
+
+class TestSteerQueueAndControlSock:
+    def test_build_steered_prompt_and_no_nesting(self):
+        first = vf.build_steered_prompt(
+            "não, clica no segundo vídeo", "abre o YouTube", lang="pt"
+        )
+        assert "não, clica no segundo vídeo" in first
+        assert "abre o YouTube" in first
+        second = vf.build_steered_prompt("agora dá play", first, lang="pt")
+        assert second.count("correção em tempo real") == 1
+
+    def test_send_or_steer_uses_atomic_replace_active_and_preserves_steering_until(
+        self, tmp_path, monkeypatch
+    ):
+        observed_steering_during_rpc: list[float] = []
+        paths_holder: dict[str, Path] = {}
+
+        def handler(req: dict) -> dict:
+            if req.get("op") == "submit":
+                vstate = json.loads(paths_holder["voice"].read_text())
+                observed_steering_during_rpc.append(float(vstate.get("steering_until", 0.0)))
+            return {"v": 1, "ok": True, "error_code": None, "error": None}
+
+        srv = _MockControlServer(handler=handler)
+        try:
+            paths = _patch_runtime(monkeypatch, tmp_path, srv.sock_path)
+            paths_holder.update(paths)
+            paths["daemon"].write_text(
+                json.dumps({"state": "acting", "last_request": "abre o YouTube"})
+            )
+
+            before = time.time()
+            ok, notice = vf.send_or_steer("não, clica no segundo vídeo")
+            assert ok is True
+            assert notice != ""
+            mutating = [r for r in srv.requests if r["op"] != "status"]
+            assert [r["op"] for r in mutating] == ["submit"]
+            req = mutating[0]
+            assert req["v"] == 1
+            assert req["replace_active"] is True
+            assert "não, clica no segundo vídeo" in req["text"]
+            assert "abre o YouTube" in req["text"]
+            assert observed_steering_during_rpc and observed_steering_during_rpc[0] > before
+        finally:
+            srv.close()
+
+    def test_midtask_continuation_sends_chained_from_over_control_sock(
+        self, tmp_path, monkeypatch
+    ):
+        srv = _MockControlServer()
+        try:
+            paths = _patch_runtime(monkeypatch, tmp_path, srv.sock_path)
+            paths["daemon"].write_text(
+                json.dumps(
+                    {
+                        "state": "idle",
+                        "label": "Listening",
+                        "last_request": "abra o youtube e busque linux",
+                        "done_summary": "Busca por linux aberta",
+                    }
+                )
+            )
+            ok, notice = vf.send_or_steer("e depois abra meu gmail", chained_from_recent=True)
+            assert ok is True
+            assert notice != ""
+            mutating = [r for r in srv.requests if r["op"] != "status"]
+            assert len(mutating) == 1
+            req = mutating[0]
+            assert req["op"] == "submit"
+            assert req["replace_active"] is False
+            assert req["chained_from"] == {
+                "prev_request": "abra o youtube e busque linux",
+                "prev_summary": "Busca por linux aberta",
+            }
+            assert "Continuação encadeada" in req["text"]
+        finally:
+            srv.close()
+
+    def test_zero_token_approve_stop_and_answer_mode_switch(self, tmp_path, monkeypatch):
+        srv = _MockControlServer()
+        try:
+            paths = _patch_runtime(monkeypatch, tmp_path, srv.sock_path)
+            paths["daemon"].write_text(
+                json.dumps(
+                    {
+                        "state": "confirming",
+                        "pending_approval": {
+                            "approval_id": "apr-123",
+                            "step_summary": "close tab",
+                        },
+                    }
+                )
+            )
+            ok, _ = vf.send_or_steer("permitir")
+            assert ok is True
+            assert srv.requests[-1] == {
+                "v": 1,
+                "op": "approve",
+                "approval_id": "apr-123",
+                "allow": True,
+            }
+
+            paths["daemon"].write_text(json.dumps({"state": "acting", "last_request": "scroll"}))
+            ok, _ = vf.send_or_steer("para tudo")
+            assert ok is True
+            assert srv.requests[-1] == {"v": 1, "op": "halt", "reason": "voice"}
+
+            ok, _ = vf.send_or_steer("modo resposta")
+            assert ok is True
+            assert srv.requests[-1] == {"v": 1, "op": "switch_mode", "mode": "answer"}
+        finally:
+            srv.close()
+
+    @pytest.mark.parametrize(
+        "phrase,expected",
+        [
+            ("e depois de achar o vídeo abra uma nova aba no meu gmail", "queue"),
+            ("Depois disso fecha o terminal", "queue"),
+            ("Em seguida clica no primeiro link", "queue"),
+            ("E também abre o calendário", "queue"),
+            ("and then open my email", "queue"),
+            ("Also check notifications", "queue"),
+            ("não, clica no segundo vídeo", "steer"),
+            ("Actually open Slack instead", "steer"),
+            ("para tudo", "stop"),
+            ("limpa a fila", "clear_queue"),
+            ("clear queue", "clear_queue"),
+        ],
+    )
+    def test_classify_midtask_intent(self, phrase, expected):
+        assert vf.classify_midtask_intent(phrase) == expected
+
+    def test_should_abort_queue_canonical_fields(self):
+        assert vf.should_abort_queue({"state": "idle", "last_say": "Pronto."}) == "continue"
+        assert vf.should_abort_queue({"state": "idle", "done_summary": "Feito"}) == "continue"
+        assert vf.should_abort_queue({"state": "idle", "label": "Paused"}) == "clear"
+        assert (
+            vf.should_abort_queue({"state": "idle", "last_say": "Qual vídeo você prefere?"})
+            == "pause"
+        )
+        assert vf.should_abort_queue({"state": "idle", "label": "Stopped"}) == "clear"
+        assert (
+            vf.should_abort_queue({"state": "idle", "label": "Você assumiu o controle"})
+            == "clear"
+        )
+        assert vf.should_abort_queue({"state": "idle", "label": "You took control"}) == "clear"
+        assert (
+            vf.should_abort_queue({"state": "idle", "error_code": "provider_quota_exceeded"})
+            == "clear"
+        )
+        assert vf.should_abort_queue({"state": "idle", "phase": "timed_out"}) == "clear"
+        assert vf.should_abort_queue({"state": "idle", "phase": "limit_reached"}) == "clear"
+        assert vf.should_abort_queue({"state": "idle", "last_error": "timeout"}) == "clear"
+
+    def test_queue_routing_preserves_task_and_steer_keeps_queue(self, tmp_path, monkeypatch):
+        srv = _MockControlServer()
+        try:
+            paths = _patch_runtime(monkeypatch, tmp_path, srv.sock_path)
+            paths["daemon"].write_text(
+                json.dumps({"state": "acting", "last_request": "abra o youtube"})
+            )
+
+            ok, msg = vf.send_or_steer("e depois abra uma nova aba no meu gmail")
+            assert ok is True and "1" in msg
+            assert [r for r in srv.requests if r["op"] != "status"] == []
+            assert len(vf.read_queue()) == 1
+
+            ok, msg = vf.send_or_steer("e também abra meu calendário")
+            assert ok is True and "2" in msg
+            assert [i["text"] for i in vf.read_queue()] == [
+                "e depois abra uma nova aba no meu gmail",
+                "e também abra meu calendário",
+            ]
+
+            srv.requests.clear()
+            ok, _ = vf.send_or_steer("não, clica no segundo vídeo")
+            assert ok is True
+            mutating = [r for r in srv.requests if r["op"] != "status"]
+            assert len(mutating) == 1
+            assert mutating[0]["op"] == "submit"
+            assert mutating[0]["replace_active"] is True
+            assert len(vf.read_queue()) == 2
+
+            srv.requests.clear()
+            ok, _ = vf.send_or_steer("limpa a fila")
+            assert ok is True
+            assert [r for r in srv.requests if r["op"] != "status"] == []
+            assert vf.read_queue() == []
+
+            srv.requests.clear()
+            vf.enqueue_task("e depois abra o gmail")
+            ok, _ = vf.send_or_steer("para tudo")
+            assert ok is True
+            mutating = [r for r in srv.requests if r["op"] != "status"]
+            assert mutating == [{"v": 1, "op": "halt", "reason": "voice"}]
+            assert vf.read_queue() == []
+        finally:
+            srv.close()

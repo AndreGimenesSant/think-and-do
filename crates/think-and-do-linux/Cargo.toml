@@ -1,0 +1,21 @@
+[package]
+name = "think-and-do-linux"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Wayland-only desktop host daemon for Think and Do speaking tad.ipc/1"
+
+[features]
+default = ["pipewire"]
+pipewire = ["dep:pipewire"]
+
+[dependencies]
+jpeg-encoder = "0.6.1"
+libc = "0.2.191"
+pipewire = { version = "0.9.2", optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+zbus = "5.13.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"

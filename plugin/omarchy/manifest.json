@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "andregimenessant.think-and-do",
+  "name": "Think and Do",
+  "version": "1.0.0",
+  "author": "AndreGimenesSant",
+  "license": "MIT",
+  "description": "Real-time AI desktop copilot with Drive, Guide, and Answer modes for Omarchy Linux.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Think and Do",
+    "description": "Talk or type to run Drive, Guide, or Answer modes on your Omarchy desktop.",
+    "category": "Utility",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

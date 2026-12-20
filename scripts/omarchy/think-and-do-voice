@@ -1,0 +1,2226 @@
+#!/usr/bin/env python3
+"""Local voice, hands-free VAD, real-time barge-in & daemon controller for Think and Do.
+
+Uses PipeWire (`pw-record`, mono 16 kHz s16) + pure-Python EnergyVAD (0% GPU in silence)
++ optional local Superwhisper transcription (`superwhisper transcribe`) + `think-and-do-linux`
+over its private Unix control socket (`$XDG_RUNTIME_DIR/think-and-do/control.sock`, `tad.ipc/1`).
+"""
+
+from __future__ import annotations
+
+import array
+import contextlib
+import fcntl
+import json
+import math
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+import unicodedata
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+
+PROTOCOL_VERSION = 1
+APP_DIR_NAME = "think-and-do"
+MAX_VOICE_SECONDS = 20  # Hard cap protecting low-RAM / fanless GPU hardware.
+DEFAULT_VOICE_PAUSE_MS = 1200
+VOICE_NOISE_ESCAPE_MS = 900
+VOICE_IDLE_TIMEOUT_S = 10.0
+VOICE_MIN_UTTERANCE_S = 0.25
+QUEUE_MAX_ITEMS = 6
+QUEUE_SETTLE_S = 0.4
+LOG_MAX_BYTES = 1024 * 1024
+HF_MAX_UTTERANCE_S = 15.0
+HF_BUSY_HANGOVER_MS = 850
+HF_MIN_UTTERANCE_S = 0.25
+HF_RATE = 16000
+HF_CHUNK_MS = 30
+HF_CHUNK_BYTES = int(HF_RATE * HF_CHUNK_MS / 1000) * 2  # 960 bytes = 480 PCM16 samples
+HF_TRANSCRIBE_COOLDOWN_S = 0.4
+CONTROL_MAX_LINE_BYTES = 64 * 1024
+
+
+def _resolve_runtime_dir_path() -> Path:
+    explicit = os.environ.get("THINK_AND_DO_RUNTIME_DIR", "").strip()
+    if explicit:
+        p = Path(explicit)
+        if not p.is_absolute():
+            raise RuntimeError("THINK_AND_DO_RUNTIME_DIR must be an absolute path")
+        return p
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if not xdg:
+        return Path("")  # Deferred fail-closed check for I/O helpers (pure imports stay safe).
+    base = Path(xdg)
+    if not base.is_absolute():
+        raise RuntimeError("XDG_RUNTIME_DIR must be an absolute path")
+    return base / APP_DIR_NAME
+
+
+def _ensure_private_dir(path: Path, *, create_parents: bool = False) -> Path:
+    if not str(path) or not path.is_absolute():
+        raise RuntimeError("XDG_RUNTIME_DIR is unset; refusing to fall back to shared /tmp")
+    with contextlib.suppress(FileNotFoundError):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(f"refusing symlink directory: {path}")
+    if not path.exists():
+        if create_parents:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        else:
+            os.mkdir(path, mode=0o700)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid():
+            raise RuntimeError(f"directory {path} owned by uid {st.st_uid}, expected {os.getuid()}")
+        if (st.st_mode & 0o777) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return path
+
+
+RUNTIME_DIR = _resolve_runtime_dir_path()
+SOCK_PATH = RUNTIME_DIR / "control.sock"
+DAEMON_STATE_PATH = RUNTIME_DIR / "desktop.json"
+VOICE_STATE_PATH = RUNTIME_DIR / "voice.json"
+VOICE_PID_PATH = RUNTIME_DIR / "voice.pid"
+VOICE_WAV_PATH = RUNTIME_DIR / "voice.wav"
+QUEUE_PATH = RUNTIME_DIR / "queue.json"
+QUEUE_LOCK_PATH = RUNTIME_DIR / "queue.lock"
+QUEUE_PID_PATH = RUNTIME_DIR / "queue.pid"
+HF_STATE_PATH = RUNTIME_DIR / "handsfree.json"
+HF_PID_PATH = RUNTIME_DIR / "handsfree.pid"
+HF_WAV_PATH = RUNTIME_DIR / "hf-utt.wav"
+DAEMON_LOCK_PATH = RUNTIME_DIR / "host.lock"
+LOGS_DIR = RUNTIME_DIR / "logs"
+VOICE_LOG_PATH = LOGS_DIR / "voice.log"
+QUEUE_LOG_PATH = LOGS_DIR / "queue.log"
+HF_LOG_PATH = LOGS_DIR / "handsfree.log"
+DAEMON_LOG_PATH = LOGS_DIR / "host.log"
+CONFIG_PATH = Path.home() / ".config/think-and-do/config.toml"
+
+THINK_AND_DO_BIN = shutil.which("think-and-do-linux") or str(
+    Path.home() / ".local/bin/think-and-do-linux"
+)
+SUPERWHISPER_BIN = shutil.which("superwhisper") or "/usr/bin/superwhisper"
+
+DEFAULT_WAKE_WORDS = ["hey do", "think and do", "think"]
+_WAKE_PREFIXES = ("ei", "oi", "hey", "ok", "okay", "ola", "fala", "yo", "alo")
+_WAKE_PHONETIC_ALIASES = {
+    "hey do": (
+        "hey do",
+        "ei do",
+        "ei du",
+        "hey du",
+        "hey doo",
+        "ei doo",
+        "oi do",
+        "oi du",
+        "ok do",
+        "ok du",
+        "ola do",
+        "ola du",
+        "e ai do",
+        "rei do",
+    ),
+    "think and do": (
+        "think and do",
+        "think in do",
+        "think n do",
+        "tink and do",
+        "fink and do",
+        "sink and do",
+    ),
+    "think": ("think", "tink", "fink"),
+}
+
+_HEY_DO_PREFIXES = frozenset(
+    {"hey", "hei", "hay", "ei", "ey", "eii", "oi", "ok", "okay", "rei", "he", "ai", "ae"}
+)
+_HEY_DO_SUFFIXES = frozenset({"do", "du", "doo", "dou", "doe", "dough", "duh", "dew", "dhu", "dho"})
+_HEY_DO_JOINED = re.compile(r"(?:h?e[iy]|hay|rei|oi)-?d(?:o|u|oo|ou|oe)")
+
+_NOISE_TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
+_POLITE_TOKENS = frozenset({"hey", "ei", "oi", "please", "por", "favor", "plz"})
+
+_STOP_PHRASES = frozenset(
+    {
+        # English
+        "stop",
+        "stop it",
+        "stop now",
+        "stop that",
+        "cancel",
+        "cancel that",
+        "cancel it",
+        "abort",
+        "halt",
+        "never mind",
+        "nevermind",
+        "freeze",
+        # Portuguese / Spanish
+        "para",
+        "pare",
+        "parar",
+        "para tudo",
+        "pode parar",
+        "para agora",
+        "cancela",
+        "cancelar",
+        "cancela isso",
+        "chega",
+        "basta",
+        "esquece",
+        "deixa pra la",
+        "interrompe",
+        "interromper",
+        "detente",
+        "alto",
+        # French / German / Russian / Japanese / Chinese / Korean / Hindi / Arabic
+        "arrete",
+        "annule",
+        "stopp",
+        "abbrechen",
+        "стоп",
+        "отмена",
+        "止めて",
+        "やめて",
+        "ストップ",
+        "停",
+        "停止",
+        "取消",
+        "멈춰",
+        "그만",
+        "रुको",
+        "توقف",
+        "إلغاء",
+    }
+)
+
+_APPROVE_PHRASES = frozenset(
+    {
+        "yes",
+        "yeah",
+        "yep",
+        "allow",
+        "approve",
+        "confirm",
+        "ok",
+        "okay",
+        "go ahead",
+        "sim",
+        "pode",
+        "permitir",
+        "permite",
+        "autorizo",
+        "autorizar",
+        "confirma",
+        "confirmar",
+        "vai",
+        "manda ver",
+    }
+)
+
+_DENY_PHRASES = frozenset(
+    {
+        "no",
+        "nope",
+        "deny",
+        "reject",
+        "cancel",
+        "dont",
+        "don't",
+        "nao",
+        "negar",
+        "nega",
+        "nao pode",
+        "recusar",
+        "recusa",
+        "cancela",
+        "cancelar",
+    }
+)
+
+_GUIDE_SWITCH_PHRASES = frozenset(
+    {
+        "guide mode",
+        "switch to guide",
+        "switch to guide mode",
+        "instructor mode",
+        "modo guia",
+        "modo instrutor",
+        "muda para modo guia",
+        "muda pro modo guia",
+        "mudar para modo guia",
+        "ativar modo guia",
+        "ativa modo guia",
+    }
+)
+
+_DRIVE_SWITCH_PHRASES = frozenset(
+    {
+        "drive mode",
+        "switch to drive",
+        "switch to drive mode",
+        "act mode",
+        "modo drive",
+        "modo agir",
+        "muda para modo drive",
+        "muda pro modo drive",
+        "mudar para modo drive",
+        "ativar modo drive",
+        "ativa modo drive",
+    }
+)
+
+_ANSWER_SWITCH_PHRASES = frozenset(
+    {
+        "answer mode",
+        "switch to answer",
+        "switch to answer mode",
+        "question mode",
+        "modo resposta",
+        "muda para modo resposta",
+        "muda pro modo resposta",
+        "mudar para modo resposta",
+        "ativar modo resposta",
+        "ativa modo resposta",
+    }
+)
+
+_CLEAR_QUEUE_PHRASES = frozenset(
+    {
+        "clear queue",
+        "cancel queue",
+        "drop queue",
+        "limpa a fila",
+        "limpar fila",
+        "limpar a fila",
+        "cancela a fila",
+        "cancelar fila",
+        "cancelar a fila",
+        "apaga a fila",
+        "apagar a fila",
+        "esvazia a fila",
+    }
+)
+
+_STEER_PREFIXES = (
+    "nao ",
+    "nao,",
+    "na verdade",
+    "espera ",
+    "espera,",
+    "pera ",
+    "perai",
+    "para e ",
+    "cancela isso e ",
+    "esquece isso",
+    "em vez disso",
+    "ao inves",
+    "melhor ",
+    "muda pra ",
+    "muda para ",
+    "troca pra ",
+    "troca para ",
+    "errado",
+    "esse nao",
+    "essa nao",
+    "no ",
+    "no,",
+    "wait ",
+    "wait,",
+    "actually",
+    "instead",
+    "rather ",
+    "stop and ",
+    "not that",
+    "wrong ",
+    "change it",
+    "never mind ",
+    "nevermind ",
+)
+
+_STEER_CONTAINS = (
+    "em vez disso",
+    "ao inves de",
+    "na verdade",
+    "do this instead",
+    "not that one",
+    "wrong one",
+    "instead of",
+)
+
+_QUEUE_PREFIXES = (
+    "e depois",
+    "depois",
+    "logo depois",
+    "ai depois",
+    "em seguida",
+    "na sequencia",
+    "tambem",
+    "e tambem",
+    "alem disso",
+    "e alem disso",
+    "ah e ",
+    "ah e",
+    "e quando",
+    "quando terminar",
+    "quando acabar",
+    "quando achar",
+    "quando encontrar",
+    "assim que",
+    "por fim",
+    "no final",
+    "e mais",
+    "e abre",
+    "e abra",
+    "e abrir",
+    "e clica",
+    "e clique",
+    "e fecha",
+    "e feche",
+    "e pesquisa",
+    "e pesquise",
+    "e procura",
+    "e procure",
+    "e escreve",
+    "e escreva",
+    "e digita",
+    "e digite",
+    "e manda",
+    "e mande",
+    "e envia",
+    "e envie",
+    "e da play",
+    "e pausa",
+    "e pause",
+    "e cria",
+    "e crie",
+    "e mostra",
+    "e mostre",
+    "e vai",
+    "e va",
+    "e volta",
+    "e volte",
+    "e entra",
+    "e entre",
+    "e acessa",
+    "e acesse",
+    "e verifica",
+    "e verifique",
+    "e checa",
+    "e cheque",
+    "e le ",
+    "e leia",
+    "e responde",
+    "e responda",
+    "and then",
+    "then",
+    "after that",
+    "afterwards",
+    "afterward",
+    "right after",
+    "once done",
+    "once you",
+    "when done",
+    "when finished",
+    "when you finish",
+    "when you find",
+    "as soon as",
+    "next",
+    "also",
+    "and also",
+    "oh and",
+    "plus",
+    "additionally",
+    "finally",
+    "and open",
+    "and click",
+    "and close",
+    "and search",
+    "and find",
+    "and play",
+    "and pause",
+    "and type",
+    "and send",
+    "and check",
+    "and go",
+    "and show",
+    "and read",
+    "and reply",
+)
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers (0% GPU, unit-testable)
+# ---------------------------------------------------------------------------
+def ensure_runtime_dirs() -> None:
+    explicit = bool(os.environ.get("THINK_AND_DO_RUNTIME_DIR", "").strip())
+    _ensure_private_dir(RUNTIME_DIR, create_parents=explicit)
+    _ensure_private_dir(LOGS_DIR, create_parents=False)
+
+
+def _rotate_and_open_log(path: Path) -> object:
+    ensure_runtime_dirs()
+    with contextlib.suppress(FileNotFoundError):
+        if os.lstat(path).st_size >= LOG_MAX_BYTES:
+            backup = path.with_name(f"{path.name}.1")
+            with contextlib.suppress(FileNotFoundError):
+                backup.unlink()
+            os.replace(path, backup)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "ab")
+
+
+def load_config_dict(path: Path = CONFIG_PATH) -> dict:
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_voice_settings(path: Path = CONFIG_PATH) -> dict:
+    cfg = load_config_dict(path)
+    voice_tbl = cfg.get("voice") if isinstance(cfg.get("voice"), dict) else {}
+    raw_pause = voice_tbl.get("pause_ms", DEFAULT_VOICE_PAUSE_MS)
+    try:
+        pause_ms = max(600, min(4000, int(raw_pause)))
+    except (TypeError, ValueError):
+        pause_ms = DEFAULT_VOICE_PAUSE_MS
+    raw_max = voice_tbl.get("max_seconds", MAX_VOICE_SECONDS)
+    try:
+        max_seconds = max(5, min(MAX_VOICE_SECONDS, int(raw_max)))
+    except (TypeError, ValueError):
+        max_seconds = MAX_VOICE_SECONDS
+    stt_backend = str(voice_tbl.get("stt_backend", "superwhisper")).strip().lower()
+    if stt_backend not in ("superwhisper", "none"):
+        stt_backend = "superwhisper"
+    return {
+        "stt_backend": stt_backend,
+        "max_seconds": max_seconds,
+        "pause_ms": pause_ms,
+        "handsfree_pause_ms": max(700, pause_ms - 200),
+    }
+
+
+def load_handsfree_settings(path: Path = CONFIG_PATH) -> dict:
+    cfg = load_config_dict(path)
+    voice_tbl = cfg.get("voice") if isinstance(cfg.get("voice"), dict) else {}
+    voice_cfg = load_voice_settings(path)
+    wake_enabled = voice_tbl.get("handsfree_wake_word", True)
+    if not isinstance(wake_enabled, bool):
+        wake_enabled = True
+    raw_words = voice_tbl.get("wake_words")
+    if isinstance(raw_words, list) and all(isinstance(w, str) and w.strip() for w in raw_words):
+        wake_words = [w.strip() for w in raw_words]
+    else:
+        wake_words = list(DEFAULT_WAKE_WORDS)
+    raw_follow = voice_tbl.get("handsfree_followup_s", 18.0)
+    try:
+        followup_s = max(5.0, min(60.0, float(raw_follow)))
+    except (TypeError, ValueError):
+        followup_s = 18.0
+    return {
+        "wake_word_enabled": wake_enabled,
+        "wake_words": wake_words,
+        "followup_s": followup_s,
+        "pause_ms": voice_cfg["handsfree_pause_ms"],
+        "max_seconds": voice_cfg["max_seconds"],
+    }
+
+
+def detect_lang(path: Path = CONFIG_PATH) -> str:
+    """Return 'pt' when config.toml `language` or system locale is Portuguese, else 'en'."""
+    cfg = load_config_dict(path)
+    lang = cfg.get("language")
+    if isinstance(lang, str) and lang.strip():
+        return "pt" if lang.strip().lower().startswith("pt") else "en"
+    locale = (os.environ.get("LC_ALL") or os.environ.get("LANG") or "").lower()
+    return "pt" if locale.startswith("pt") else "en"
+
+
+def _tr(en: str, pt: str) -> str:
+    return pt if detect_lang() == "pt" else en
+
+
+def clean_transcript(text: str) -> str:
+    words = _NOISE_TAGS.sub(" ", text or "")
+    if not any(unicodedata.category(ch)[0] in "LN" for ch in words):
+        return ""
+    return " ".join(words.split())
+
+
+def normalize_utterance(text: str) -> str:
+    cleaned = clean_transcript(text)
+    s = unicodedata.normalize("NFD", cleaned.replace("’", "'").lower())
+    s = "".join(
+        " " if unicodedata.category(ch)[0] == "P" and ch not in "'-" else ch
+        for ch in s
+        if not (unicodedata.category(ch) == "Mn" and 0x0300 <= ord(ch) <= 0x036F)
+    )
+    s = unicodedata.normalize("NFC", s)
+    return " ".join(s.split()).strip(" '-")
+
+
+def is_stop_command(text: str) -> bool:
+    norm = normalize_utterance(text)
+    if not norm:
+        return False
+    if norm in _STOP_PHRASES:
+        return True
+    tokens = norm.split()
+    # Strip optional polite prefix/suffix tokens ("hey stop", "para por favor").
+    while tokens and tokens[0] in _POLITE_TOKENS:
+        tokens.pop(0)
+    while tokens and tokens[-1] in _POLITE_TOKENS:
+        tokens.pop()
+    if not tokens:
+        return False
+    stripped = " ".join(tokens)
+    if stripped in _STOP_PHRASES:
+        return True
+    # Allow 2x-3x repetition of a single stop word ("stop stop", "para para para").
+    return 2 <= len(tokens) <= 3 and len(set(tokens)) == 1 and tokens[0] in _STOP_PHRASES
+
+
+def match_confirm_reply(text: str) -> bool | None:
+    norm = normalize_utterance(text)
+    if norm in _APPROVE_PHRASES:
+        return True
+    if norm in _DENY_PHRASES:
+        return False
+    return None
+
+
+def match_mode_switch(text: str) -> str | None:
+    norm = normalize_utterance(text)
+    if norm in _GUIDE_SWITCH_PHRASES:
+        return "guide"
+    if norm in _DRIVE_SWITCH_PHRASES:
+        return "drive"
+    if norm in _ANSWER_SWITCH_PHRASES:
+        return "answer"
+    return None
+
+
+def _expand_wake_candidates(wake_words: list[str]) -> list[str]:
+    expanded: set[str] = set()
+    for raw in wake_words:
+        base = normalize_utterance(raw)
+        if not base:
+            continue
+        forms = _WAKE_PHONETIC_ALIASES.get(base, (base,))
+        for f in forms:
+            expanded.add(f)
+            for pfx in _WAKE_PREFIXES:
+                expanded.add(f"{pfx} {f}")
+    return sorted(expanded, key=lambda s: (-len(s.split()), -len(s)))
+
+
+def match_wake_word(text: str, wake_words: list[str] | None = None) -> tuple[bool, str]:
+    """Match whole-word wake prefix only; bare 'do' and mid-sentence words never trigger."""
+    cleaned = clean_transcript(text)
+    if not cleaned:
+        return False, ""
+    words = wake_words if wake_words is not None else DEFAULT_WAKE_WORDS
+    candidates = _expand_wake_candidates(words)
+
+    tokens = list(re.finditer(r"[^\s]+", cleaned))
+    norm_tokens = [normalize_utterance(m.group(0)) for m in tokens]
+    pairs = [(m, nt) for m, nt in zip(tokens, norm_tokens, strict=True) if nt]
+    if not pairs:
+        return False, ""
+
+    for cand in candidates:
+        parts = cand.split()
+        n = len(parts)
+        if len(pairs) >= n and [nt for _, nt in pairs[:n]] == parts:
+            end_pos = pairs[n - 1][0].end()
+            remainder = cleaned[end_pos:].lstrip(" ,.:;!?-—–")
+            return True, remainder.strip()
+
+    if any(normalize_utterance(w) == "hey do" for w in words):
+        norm = [nt for _, nt in pairs]
+        n_used = 0
+        if len(norm) >= 2 and norm[0] in _HEY_DO_PREFIXES and norm[1] in _HEY_DO_SUFFIXES:
+            n_used = 2
+        elif (
+            len(norm) >= 3
+            and " ".join(norm[:2]) in ("e ai", "ei ei", "hey hey")
+            and norm[2] in _HEY_DO_SUFFIXES
+        ):
+            n_used = 3
+        elif norm and _HEY_DO_JOINED.fullmatch(norm[0]):
+            n_used = 1
+        if n_used:
+            end_pos = pairs[n_used - 1][0].end()
+            remainder = cleaned[end_pos:].lstrip(" ,.:;!?-—–")
+            return True, remainder.strip()
+    return False, ""
+
+
+def rms_dbfs(pcm: bytes) -> float:
+    s = array.array("h")
+    s.frombytes(pcm[: len(pcm) // 2 * 2])
+    if not s:
+        return -120.0
+    acc = sum(x * x for x in s) / len(s)
+    if acc <= 0:
+        return -120.0
+    return 20.0 * math.log10(math.sqrt(acc) / 32768.0)
+
+
+@dataclass
+class EnergyVAD:
+    """Adaptive noise-floor Energy VAD (pure Python, 0% GPU)."""
+
+    rate: int = HF_RATE
+    margin_db: float = 10.5
+    min_db: float = -45.0
+    start_ms: int = 90
+    hangover_ms: int = 850
+    noise_escape_ms: int = 750
+    noise_escape_db: float = 10.0
+    noise_steady_db: float = 6.0
+    max_utterance_s: float = HF_MAX_UTTERANCE_S
+    noise_db: float = -60.0
+    _voiced_samples: int = 0
+    _silent_samples: int = 0
+    _steady_samples: int = 0
+    _steady_lo: float = 0.0
+    _steady_hi: float = 0.0
+    _peak_db: float = -120.0
+    _active: bool = False
+    _buf: bytearray = field(default_factory=bytearray)
+    _pre: list[bytes] = field(default_factory=list)
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def reset(self) -> None:
+        self._active = False
+        self._voiced_samples = 0
+        self._silent_samples = 0
+        self._steady_samples = 0
+        self._peak_db = -120.0
+        self._buf = bytearray()
+        self._pre = []
+
+    def feed(self, pcm: bytes) -> list[tuple[str, bytes]]:
+        if not pcm:
+            return []
+        samples = len(pcm) // 2
+        db = rms_dbfs(pcm)
+        voiced = db > max(self.min_db, self.noise_db + self.margin_db)
+        if not voiced and not self._active:
+            self.noise_db = 0.95 * self.noise_db + 0.05 * db
+        out: list[tuple[str, bytes]] = []
+        if not self._active:
+            self._pre = (self._pre + [pcm])[-10:]
+            self._voiced_samples = self._voiced_samples + samples if voiced else 0
+            self._peak_db = max(self._peak_db, db) if voiced else -120.0
+            if self._voiced_samples * 1000 >= self.start_ms * self.rate:
+                self._active = True
+                self._silent_samples = 0
+                self._steady_samples = 0
+                self._buf = bytearray(b"".join(self._pre))
+                out.append(("start", b""))
+            return out
+
+        self._buf.extend(pcm)
+        if voiced:
+            self._peak_db = max(self._peak_db, db)
+        self._silent_samples = 0 if voiced else self._silent_samples + samples
+        self._update_steady(db, voiced, samples)
+
+        escaped = (
+            self.noise_escape_ms > 0
+            and self._steady_samples * 1000 >= self.noise_escape_ms * self.rate
+        )
+        if escaped:
+            self.noise_db = max(self.noise_db, self._steady_hi)
+
+        if (
+            self._silent_samples * 1000 >= self.hangover_ms * self.rate
+            or escaped
+            or len(self._buf) / 2 / self.rate >= self.max_utterance_s
+        ):
+            out.append(("end", bytes(self._buf)))
+            self.reset()
+        return out
+
+    def _update_steady(self, db: float, voiced: bool, samples: int) -> None:
+        if not voiced or db > self._peak_db - self.noise_escape_db:
+            self._steady_samples = 0
+            return
+        if self._steady_samples == 0:
+            self._steady_lo = self._steady_hi = db
+            self._steady_samples = samples
+            return
+        lo, hi = min(self._steady_lo, db), max(self._steady_hi, db)
+        if hi - lo <= self.noise_steady_db:
+            self._steady_lo, self._steady_hi = lo, hi
+            self._steady_samples += samples
+        else:
+            self._steady_lo = self._steady_hi = db
+            self._steady_samples = samples
+
+
+def is_clear_queue_command(text: str) -> bool:
+    return normalize_utterance(text) in _CLEAR_QUEUE_PHRASES
+
+
+def classify_midtask_intent(text: str) -> str:
+    if is_stop_command(text):
+        return "stop"
+    if is_clear_queue_command(text):
+        return "clear_queue"
+    norm = normalize_utterance(text)
+    if not norm:
+        return "steer"
+    if any(phrase in norm for phrase in _STEER_CONTAINS):
+        return "steer"
+    for pfx in _STEER_PREFIXES:
+        p = pfx.rstrip(" ,")
+        if norm == p or norm.startswith(p + " "):
+            return "steer"
+    for pfx in sorted(_QUEUE_PREFIXES, key=lambda s: -len(s)):
+        p = pfx.rstrip(" ")
+        if norm == p or norm.startswith(p + " "):
+            return "queue"
+    return "steer"
+
+
+def build_chained_prompt(
+    text: str, prev_request: str = "", prev_done_summary: str = "", lang: str = "en"
+) -> str:
+    clean = " ".join(text.split())
+    prev = re.sub(
+        r"\s*\((?:correção em tempo real|live mid-task correction)[^)]*\)\s*$",
+        "",
+        " ".join((prev_request or "").split()),
+    ).strip()
+    done = " ".join((prev_done_summary or "").split())
+    if not prev and not done:
+        return clean
+    if lang == "pt":
+        detail = f'"{prev[:180]}"' if prev else "tarefa anterior"
+        if done:
+            detail += f' — resultado: "{done[:140]}"'
+        return (
+            f"Continuação encadeada do pedido anterior já concluído na tela ({detail}). "
+            f"Mantenha o que já foi feito e execute agora a próxima etapa:\n{clean}"
+        )
+    detail = f'"{prev[:180]}"' if prev else "previous task"
+    if done:
+        detail += f' — result: "{done[:140]}"'
+    return (
+        f"Chained continuation of the previous completed request on screen ({detail}). "
+        f"Keep what was already done and perform the next step:\n{clean}"
+    )
+
+
+def should_abort_queue(desktop_state: dict) -> str:
+    """Inspect canonical fields of `desktop.json` after a task finishes."""
+    label = str(desktop_state.get("label") or "").strip().lower()
+    err = str(desktop_state.get("last_error") or "").strip()
+    err_code = str(desktop_state.get("error_code") or "").strip().lower()
+    phase = str(desktop_state.get("phase") or "").strip().lower()
+    last_say = str(desktop_state.get("last_say") or "").strip()
+    done_sum = str(desktop_state.get("done_summary") or "").strip()
+
+    if err or err_code:
+        return "clear"
+    if phase in ("halted", "stuck", "failed", "timed_out", "limit_reached"):
+        return "clear"
+    if (
+        label in ("stopped", "denied")
+        or "assumiu o controle" in label
+        or "took control" in label
+        or "takeover" in label
+    ):
+        return "clear"
+    if label == "paused" and not done_sum:
+        return "clear"
+    if "?" in last_say:
+        return "pause"
+    return "continue"
+
+
+def build_steered_prompt(text: str, previous_request: str, lang: str = "en") -> str:
+    clean = " ".join(text.split())
+    prev = " ".join((previous_request or "").split())
+    if not prev or normalize_utterance(prev) == normalize_utterance(clean):
+        return clean
+    prev = re.sub(
+        r"\s*\((?:correção em tempo real|live mid-task correction)[^)]*\)\s*$", "", prev
+    ).strip()
+    if not prev:
+        return clean
+    if lang == "pt":
+        return f"{clean} (correção em tempo real durante o pedido anterior: {prev[:180]})"
+    return f"{clean} (live mid-task correction while executing previous request: {prev[:180]})"
+
+
+# ---------------------------------------------------------------------------
+# Runtime state, `control.sock` (`tad.ipc/1`), and process helpers
+# ---------------------------------------------------------------------------
+def voice_available() -> bool:
+    settings = load_voice_settings()
+    if settings["stt_backend"] == "none":
+        return False
+    return shutil.which("pw-record") is not None and (
+        shutil.which("superwhisper") is not None or Path(SUPERWHISPER_BIN).is_file()
+    )
+
+
+def write_json_atomic(path: Path, data: object) -> None:
+    if not str(path) or not path.parent.is_absolute():
+        raise RuntimeError("runtime directory unavailable")
+    with contextlib.suppress(FileNotFoundError):
+        if stat.S_ISLNK(os.lstat(path).st_mode):
+            raise RuntimeError(f"refusing symlink state file: {path}")
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        os.write(fd, raw)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def read_json(path: Path) -> dict:
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            if stat.S_ISLNK(os.lstat(path).st_mode):
+                return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def set_voice_state(
+    phase: str,
+    recording: bool = False,
+    text: str = "",
+    error: str = "",
+    *,
+    speaking: bool = False,
+    steering_until: float = 0.0,
+) -> None:
+    ensure_runtime_dirs()
+    write_json_atomic(
+        VOICE_STATE_PATH,
+        {
+            "phase": phase,
+            "recording": recording,
+            "speaking": speaking,
+            "text": text,
+            "error": error,
+            "steering_until": steering_until,
+            "updated": time.time(),
+        },
+    )
+
+
+def control_call(payload: dict, *, timeout_s: float = 5.0) -> dict | None:
+    """Send one `tad.ipc/1` JSON line to `control.sock` and decode the reply."""
+    if not str(SOCK_PATH) or not SOCK_PATH.exists():
+        return None
+    req = json.dumps({"v": PROTOCOL_VERSION, **payload}, separators=(",", ":")) + "\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout_s)
+            s.connect(str(SOCK_PATH))
+            s.sendall(req.encode("utf-8"))
+            with s.makefile("rb") as stream:
+                line = stream.readline(CONTROL_MAX_LINE_BYTES + 1)
+            if not line or len(line) > CONTROL_MAX_LINE_BYTES:
+                return None
+            obj = json.loads(line.decode("utf-8"))
+            return obj if isinstance(obj, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _with_queue_lock(fn):
+    ensure_runtime_dirs()
+    fd = os.open(
+        QUEUE_LOCK_PATH, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600
+    )
+    with os.fdopen(fd, "w") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            return fn()
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def read_queue() -> list[dict]:
+    def _load():
+        try:
+            raw = json.loads(QUEUE_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return [
+                    item
+                    for item in raw
+                    if isinstance(item, dict) and str(item.get("text", "")).strip()
+                ]
+        except Exception:
+            pass
+        return []
+
+    return _with_queue_lock(_load)
+
+
+def enqueue_task(text: str, context: str = "") -> int:
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return len(read_queue())
+
+    def _add():
+        try:
+            raw = json.loads(QUEUE_PATH.read_text(encoding="utf-8"))
+            items = (
+                [i for i in raw if isinstance(i, dict) and str(i.get("text", "")).strip()]
+                if isinstance(raw, list)
+                else []
+            )
+        except Exception:
+            items = []
+        if len(items) >= QUEUE_MAX_ITEMS:
+            return len(items)
+        items.append(
+            {
+                "id": f"{time.time_ns()}",
+                "text": cleaned,
+                "context": " ".join((context or "").split())[:220],
+                "added_at": time.time(),
+            }
+        )
+        write_json_atomic(QUEUE_PATH, items)
+        return len(items)
+
+    return _with_queue_lock(_add)
+
+
+def pop_next_queued() -> dict | None:
+    def _pop():
+        try:
+            raw = json.loads(QUEUE_PATH.read_text(encoding="utf-8"))
+            items = (
+                [i for i in raw if isinstance(i, dict) and str(i.get("text", "")).strip()]
+                if isinstance(raw, list)
+                else []
+            )
+        except Exception:
+            return None
+        if not items:
+            QUEUE_PATH.unlink(missing_ok=True)
+            return None
+        first = items.pop(0)
+        if items:
+            write_json_atomic(QUEUE_PATH, items)
+        else:
+            QUEUE_PATH.unlink(missing_ok=True)
+        return first
+
+    return _with_queue_lock(_pop)
+
+
+def clear_queue() -> int:
+    def _clear():
+        try:
+            raw = json.loads(QUEUE_PATH.read_text(encoding="utf-8"))
+            count = len(raw) if isinstance(raw, list) else 0
+        except Exception:
+            count = 0
+        QUEUE_PATH.unlink(missing_ok=True)
+        return count
+
+    return _with_queue_lock(_clear)
+
+
+def _write_pid_0600(path: Path, pid: int) -> None:
+    ensure_runtime_dirs()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, str(pid).encode("ascii"))
+    finally:
+        os.close(fd)
+
+
+def current_queue_pid() -> int | None:
+    return _read_live_pid(QUEUE_PID_PATH)
+
+
+def stop_queue_watcher() -> None:
+    pid = current_queue_pid()
+    if pid is not None:
+        _terminate_pid(pid, process_group=True)
+    QUEUE_PID_PATH.unlink(missing_ok=True)
+
+
+def ensure_queue_watcher() -> None:
+    if current_queue_pid() is not None:
+        return
+    log_f = _rotate_and_open_log(QUEUE_LOG_PATH)
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "queue-run"],
+        stdin=subprocess.DEVNULL,
+        stdout=log_f,
+        stderr=log_f,
+        start_new_session=True,
+        close_fds=True,
+    )
+    log_f.close()
+    _write_pid_0600(QUEUE_PID_PATH, proc.pid)
+
+
+def run_queue_watcher() -> int:
+    _write_pid_0600(QUEUE_PID_PATH, os.getpid())
+    stop_flag = False
+
+    def _on_signal(_signum, _frame):
+        nonlocal stop_flag
+        stop_flag = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    offline_since = 0.0
+    abort_since = 0.0
+    try:
+        while not stop_flag:
+            items = read_queue()
+            if not items:
+                return 0
+
+            if not daemon_reachable():
+                if offline_since == 0.0:
+                    offline_since = time.monotonic()
+                elif time.monotonic() - offline_since > 6.0:
+                    clear_queue()
+                    return 0
+                time.sleep(0.25)
+                continue
+            offline_since = 0.0
+
+            voice = read_json(VOICE_STATE_PATH)
+            if time.time() < float(voice.get("steering_until") or 0.0):
+                abort_since = 0.0
+                time.sleep(0.15)
+                continue
+
+            daemon = read_json(DAEMON_STATE_PATH)
+            d_state = daemon.get("state", "offline")
+            if d_state in ("thinking", "acting", "confirming"):
+                abort_since = 0.0
+                time.sleep(0.18)
+                continue
+
+            if d_state != "idle":
+                time.sleep(0.2)
+                continue
+
+            decision = should_abort_queue(daemon)
+            if decision == "clear":
+                if abort_since == 0.0:
+                    abort_since = time.monotonic()
+                elif time.monotonic() - abort_since >= 0.6:
+                    clear_queue()
+                    return 0
+                time.sleep(0.15)
+                continue
+            abort_since = 0.0
+
+            if decision == "pause":
+                time.sleep(0.35)
+                continue
+
+            time.sleep(QUEUE_SETTLE_S)
+            if stop_flag:
+                return 0
+            daemon2 = read_json(DAEMON_STATE_PATH)
+            if daemon2.get("state") != "idle" or should_abort_queue(daemon2) != "continue":
+                continue
+
+            item = pop_next_queued()
+            if item is None:
+                return 0
+
+            prev_req = daemon2.get("last_request") or item.get("context", "")
+            prev_done = daemon2.get("done_summary", "")
+            payload_text = build_chained_prompt(item["text"], prev_req, prev_done, lang=detect_lang())
+
+            reply = control_call(
+                {
+                    "op": "submit",
+                    "text": payload_text,
+                    "source": "queue",
+                    "replace_active": False,
+                    "chained_from": {"prev_request": prev_req, "prev_summary": prev_done},
+                },
+                timeout_s=10.0,
+            )
+            if not reply or not reply.get("ok"):
+                err = (
+                    (reply or {}).get("error")
+                    or _tr("Failed to start queued task", "Erro ao iniciar tarefa na fila")
+                )
+                set_voice_state("idle", recording=False, text=item["text"], error=str(err))
+                return 1
+
+            set_voice_state("idle", recording=False, text=item["text"])
+
+            wait_deadline = time.monotonic() + 4.0
+            while not stop_flag and time.monotonic() < wait_deadline:
+                d_check = read_json(DAEMON_STATE_PATH)
+                if d_check.get("state") in ("thinking", "acting", "confirming"):
+                    break
+                if d_check.get("last_request") == payload_text and d_check.get("label") != "Done":
+                    break
+                time.sleep(0.12)
+    finally:
+        if _read_live_pid(QUEUE_PID_PATH) == os.getpid():
+            QUEUE_PID_PATH.unlink(missing_ok=True)
+    return 0
+
+
+def set_handsfree_state(
+    enabled: bool,
+    status: str = "off",
+    *,
+    followup_left: int = 0,
+    wake_hint: str = "",
+    notice: str = "",
+    notice_ts: float = 0.0,
+) -> None:
+    ensure_runtime_dirs()
+    write_json_atomic(
+        HF_STATE_PATH,
+        {
+            "enabled": enabled,
+            "status": status,
+            "followup_left": max(0, int(followup_left)),
+            "wake_hint": wake_hint,
+            "notice": notice,
+            "notice_ts": notice_ts,
+            "updated": time.time(),
+        },
+    )
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _read_live_pid(path: Path) -> int | None:
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+        if pid_alive(pid):
+            return pid
+    except Exception:
+        pass
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+    return None
+
+
+def current_recorder_pid() -> int | None:
+    return _read_live_pid(VOICE_PID_PATH)
+
+
+def current_handsfree_pid() -> int | None:
+    return _read_live_pid(HF_PID_PATH)
+
+
+def daemon_reachable() -> bool:
+    reply = control_call({"op": "status"}, timeout_s=0.35)
+    return bool(reply and reply.get("ok"))
+
+
+def start_daemon() -> bool:
+    ensure_runtime_dirs()
+    if daemon_reachable():
+        return True
+    lock_fd = os.open(
+        DAEMON_LOCK_PATH, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600
+    )
+    lock_f = os.fdopen(lock_fd, "w")
+    try:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_f.close()
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            if daemon_reachable():
+                return True
+            time.sleep(0.25)
+        return False
+    try:
+        if daemon_reachable():
+            return True
+        subprocess.run(
+            ["systemctl", "--user", "start", "think-and-do-brain.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        set_voice_state(
+            "starting",
+            recording=False,
+            text=_tr("Select your display...", "Selecione seu monitor..."),
+        )
+        log_f = _rotate_and_open_log(DAEMON_LOG_PATH)
+        subprocess.Popen(
+            [THINK_AND_DO_BIN, "--daemon", "--mode", "drive", "--allow-drive"],
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            start_new_session=True,
+            close_fds=True,
+        )
+        log_f.close()
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            if daemon_reachable():
+                set_voice_state("idle", recording=False)
+                return True
+            time.sleep(0.25)
+        set_voice_state(
+            "idle",
+            recording=False,
+            error=_tr(
+                "Timed out waiting for display picker",
+                "Tempo esgotado aguardando o seletor de tela",
+            ),
+        )
+        return False
+    finally:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        lock_f.close()
+
+
+def stop_daemon() -> None:
+    stop_handsfree()
+    clear_queue()
+    stop_queue_watcher()
+    if daemon_reachable():
+        control_call({"op": "shutdown"}, timeout_s=5.0)
+    set_voice_state("idle", recording=False)
+
+
+# ---------------------------------------------------------------------------
+# Unified Send / Atomic Steering / Queue Routing over `control.sock`
+# ---------------------------------------------------------------------------
+def send_or_steer(
+    text: str,
+    *,
+    chained_from_recent: bool = False,
+    source: str = "voice",
+) -> tuple[bool, str]:
+    """Dispatch text/voice with 0-token local stop/approve/mode + atomic `replace_active`."""
+    cleaned = clean_transcript(text)
+    if not cleaned:
+        return False, ""
+
+    running = daemon_reachable()
+    daemon = read_json(DAEMON_STATE_PATH) if running else {}
+    d_state = daemon.get("state", "offline") if running else "offline"
+
+    # 1. Voice/text approval when `pending_approval` is waiting (0 LLM tokens).
+    if running and d_state == "confirming":
+        pending = daemon.get("pending_approval") or {}
+        apr_id = pending.get("approval_id")
+        decision = match_confirm_reply(cleaned)
+        if apr_id and decision is not None:
+            reply = control_call(
+                {"op": "approve", "approval_id": str(apr_id), "allow": bool(decision)},
+                timeout_s=5.0,
+            )
+            ok = bool(reply and reply.get("ok"))
+            msg = (
+                _tr("Action allowed by voice", "Ação permitida por voz")
+                if decision
+                else _tr("Action denied by voice", "Ação negada por voz")
+            )
+            return ok, msg
+
+    # 2. Zero-token stop — clears queued continuations too.
+    if is_stop_command(cleaned):
+        clear_queue()
+        stop_queue_watcher()
+        if running and d_state in ("thinking", "acting", "confirming"):
+            control_call({"op": "halt", "reason": source}, timeout_s=5.0)
+            return True, _tr("Stopped", "Interrompido")
+        return True, _tr("Queue cleared", "Fila limpa") if running else ""
+
+    # 2b. Zero-token queue clear without interrupting active job.
+    if is_clear_queue_command(cleaned):
+        removed = clear_queue()
+        stop_queue_watcher()
+        msg = (
+            _tr(f"Cleared {removed} queued action(s)", f"Fila limpa ({removed})")
+            if removed
+            else _tr("Queue already empty", "A fila já está vazia")
+        )
+        return True, msg
+
+    # 3. Zero-token 3-mode switch (`drive`, `guide`, `answer`).
+    new_mode = match_mode_switch(cleaned)
+    if new_mode is not None:
+        if not running and not start_daemon():
+            return False, _tr("Could not start daemon", "Não foi possível iniciar o daemon")
+        reply = control_call({"op": "switch_mode", "mode": new_mode}, timeout_s=5.0)
+        if not reply or not reply.get("ok"):
+            return False, str((reply or {}).get("error") or "mode switch refused")
+        labels = {
+            "guide": _tr("Switched to Guide Mode", "Modo Guia ativado"),
+            "drive": _tr("Switched to Drive Mode", "Modo Drive ativado"),
+            "answer": _tr("Switched to Answer Mode", "Modo Resposta ativado"),
+        }
+        return True, labels[new_mode]
+
+    # 4. Ensure host daemon is online.
+    if not running:
+        if not start_daemon():
+            return False, _tr("Could not start daemon", "Não foi possível iniciar o daemon")
+        daemon = read_json(DAEMON_STATE_PATH)
+        d_state = daemon.get("state", "idle")
+
+    # 5. Mid-task routing: FIFO continuation queue vs atomic `replace_active` steering.
+    payload_text = cleaned
+    replace_active = False
+    chained_from: dict | None = None
+    notice = ""
+
+    if d_state in ("thinking", "acting", "confirming"):
+        prev_req = daemon.get("last_request", "")
+        if classify_midtask_intent(cleaned) == "queue":
+            count = enqueue_task(cleaned, context=prev_req)
+            ensure_queue_watcher()
+            set_voice_state("idle", recording=False, text=cleaned)
+            return True, _tr(f"Queued next (#{count})", f"Na fila (#{count})")
+
+        set_voice_state("idle", recording=False, text=cleaned, steering_until=time.time() + 3.0)
+        payload_text = build_steered_prompt(cleaned, prev_req, lang=detect_lang())
+        replace_active = True
+        notice = _tr("Adjusted mid-task", "Ajustando em tempo real")
+    elif chained_from_recent and classify_midtask_intent(cleaned) == "queue":
+        prev_req = daemon.get("last_request", "")
+        prev_sum = daemon.get("done_summary", "")
+        payload_text = build_chained_prompt(cleaned, prev_req, prev_sum, lang=detect_lang())
+        chained_from = {"prev_request": prev_req, "prev_summary": prev_sum}
+        notice = _tr("Continuing next step", "Continuando próxima etapa")
+
+    reply = control_call(
+        {
+            "op": "submit",
+            "text": payload_text,
+            "source": source,
+            "replace_active": replace_active,
+            "chained_from": chained_from,
+            "wait": False,
+        },
+        timeout_s=10.0,
+    )
+    if not reply or not reply.get("ok"):
+        err = str((reply or {}).get("error") or _tr("Host request failed", "Falha ao enviar pedido"))
+        set_voice_state("idle", recording=False, text=cleaned, error=err, steering_until=0.0)
+        return False, err
+    set_voice_state("idle", recording=False, text=cleaned, steering_until=0.0)
+    return True, notice
+
+
+# ---------------------------------------------------------------------------
+# Single-Shot Voice Command (EnergyVAD + Hard 20s Cap)
+# ---------------------------------------------------------------------------
+def _terminate_pid(pid: int, *, process_group: bool = False) -> None:
+    for sig, wait_s in ((signal.SIGINT, 0.5), (signal.SIGTERM, 0.5), (signal.SIGKILL, 0.2)):
+        if not pid_alive(pid):
+            return
+        try:
+            if process_group:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.kill(pid, sig)
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline and pid_alive(pid):
+            time.sleep(0.03)
+
+
+def _stop_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def _extract_voice_once_pcm(
+    vad: EnergyVAD,
+    raw_all: bytes,
+    *,
+    min_seconds: float = VOICE_MIN_UTTERANCE_S,
+    min_db: float = -43.0,
+) -> bytes | None:
+    candidate = bytes(vad._buf) if vad.active and vad._buf else raw_all
+    min_bytes = int(HF_RATE * min_seconds) * 2
+    if len(candidate) < min_bytes:
+        return None
+    step = HF_CHUNK_BYTES
+    has_voice = any(
+        rms_dbfs(candidate[i : i + step]) > min_db for i in range(0, len(candidate), step)
+    )
+    return candidate if has_voice else None
+
+
+def start_recording() -> int:
+    if not voice_available():
+        set_voice_state(
+            "idle",
+            recording=False,
+            error=_tr(
+                "Voice requires Superwhisper + pw-record (text mode is ready)",
+                "Voz requer Superwhisper + pw-record (modo texto pronto)",
+            ),
+        )
+        return 1
+    if current_recorder_pid() is not None:
+        return 0
+    if not daemon_reachable() and not start_daemon():
+        return 1
+    VOICE_WAV_PATH.unlink(missing_ok=True)
+    log_f = _rotate_and_open_log(VOICE_LOG_PATH)
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "voice-run"],
+        stdin=subprocess.DEVNULL,
+        stdout=log_f,
+        stderr=log_f,
+        start_new_session=True,
+        close_fds=True,
+    )
+    log_f.close()
+    _write_pid_0600(VOICE_PID_PATH, proc.pid)
+    set_voice_state("listening", recording=True, speaking=False)
+    return 0
+
+
+def run_voice_once_loop() -> int:
+    _write_pid_0600(VOICE_PID_PATH, os.getpid())
+    cancel_flag = False
+    finish_now = False
+
+    def _on_cancel(_signum, _frame):
+        nonlocal cancel_flag
+        cancel_flag = True
+
+    def _on_finish_now(_signum, _frame):
+        nonlocal finish_now
+        finish_now = True
+
+    signal.signal(signal.SIGTERM, _on_cancel)
+    signal.signal(signal.SIGINT, _on_cancel)
+    signal.signal(signal.SIGUSR1, _on_finish_now)
+
+    rec = subprocess.Popen(
+        [
+            "pw-record",
+            "--raw",
+            "--rate",
+            str(HF_RATE),
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--latency",
+            "40ms",
+            "-",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert rec.stdout is not None
+    fd = rec.stdout.fileno()
+    os.set_blocking(fd, False)
+
+    voice_cfg = load_voice_settings()
+    max_s = min(MAX_VOICE_SECONDS, voice_cfg["max_seconds"])
+    vad = EnergyVAD(
+        rate=HF_RATE,
+        margin_db=11.0,
+        min_db=-43.0,
+        start_ms=90,
+        hangover_ms=voice_cfg["pause_ms"],
+        noise_escape_ms=VOICE_NOISE_ESCAPE_MS,
+        max_utterance_s=float(max_s),
+    )
+    max_raw_bytes = int(HF_RATE * max_s) * 2
+    pcm_buf = bytearray()
+    raw_all = bytearray()
+    captured_pcm: bytes | None = None
+    speech_started = False
+    start_t = time.monotonic()
+    set_voice_state("listening", recording=True, speaking=False)
+
+    try:
+        while not cancel_flag and rec.poll() is None:
+            if finish_now:
+                captured_pcm = _extract_voice_once_pcm(vad, bytes(raw_all))
+                break
+            now = time.monotonic()
+            if not speech_started and (now - start_t) >= VOICE_IDLE_TIMEOUT_S:
+                set_voice_state(
+                    "idle",
+                    recording=False,
+                    speaking=False,
+                    error=_tr("No speech detected", "Nenhuma fala detectada"),
+                )
+                return 1
+            if (now - start_t) >= (max_s + 2.0):
+                captured_pcm = _extract_voice_once_pcm(vad, bytes(raw_all))
+                break
+
+            ready, _, _ = select.select([fd], [], [], 0.15)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            pcm_buf.extend(chunk)
+            raw_all.extend(chunk)
+            if len(raw_all) > max_raw_bytes:
+                del raw_all[: len(raw_all) - max_raw_bytes]
+
+            while len(pcm_buf) >= HF_CHUNK_BYTES:
+                frame = bytes(pcm_buf[:HF_CHUNK_BYTES])
+                del pcm_buf[:HF_CHUNK_BYTES]
+                for kind, audio_pcm in vad.feed(frame):
+                    if kind == "start":
+                        speech_started = True
+                        set_voice_state("listening", recording=True, speaking=True)
+                    elif kind == "end":
+                        captured_pcm = audio_pcm
+                        break
+                if captured_pcm is not None:
+                    break
+            if captured_pcm is not None:
+                break
+
+        _stop_proc(rec)
+
+        if cancel_flag:
+            set_voice_state("idle", recording=False, speaking=False)
+            return 0
+        if not captured_pcm or (len(captured_pcm) / 2.0 / HF_RATE) < VOICE_MIN_UTTERANCE_S:
+            set_voice_state(
+                "idle",
+                recording=False,
+                speaking=False,
+                error=_tr("No speech detected", "Nenhuma fala detectada"),
+            )
+            return 1
+
+        set_voice_state("transcribing", recording=False, speaking=False)
+        VOICE_WAV_PATH.unlink(missing_ok=True)
+        try:
+            _write_pcm_wav(VOICE_WAV_PATH, captured_pcm, HF_RATE)
+            text, err = transcribe_wav(VOICE_WAV_PATH)
+        finally:
+            VOICE_WAV_PATH.unlink(missing_ok=True)
+
+        if cancel_flag:
+            set_voice_state("idle", recording=False, speaking=False)
+            return 0
+        if err or not text:
+            set_voice_state(
+                "idle",
+                recording=False,
+                speaking=False,
+                error=err or _tr("Could not understand audio", "Não entendi o áudio"),
+            )
+            return 1
+
+        ok, _notice = send_or_steer(text, source="voice")
+        if ok:
+            print(text)
+            return 0
+        return 1
+    finally:
+        _stop_proc(rec)
+        VOICE_WAV_PATH.unlink(missing_ok=True)
+        if _read_live_pid(VOICE_PID_PATH) == os.getpid():
+            VOICE_PID_PATH.unlink(missing_ok=True)
+
+
+def cancel_recording() -> int:
+    pid = current_recorder_pid()
+    if pid is not None:
+        _terminate_pid(pid, process_group=True)
+    VOICE_PID_PATH.unlink(missing_ok=True)
+    VOICE_WAV_PATH.unlink(missing_ok=True)
+    set_voice_state("idle", recording=False, speaking=False)
+    return 0
+
+
+def _clamp_wav_duration(wav_path: Path, max_seconds: int = MAX_VOICE_SECONDS) -> Path:
+    limit = min(MAX_VOICE_SECONDS, max_seconds)
+    try:
+        with wave.open(str(wav_path), "rb") as src:
+            params = src.getparams()
+            max_frames = int(params.framerate * limit)
+            if params.nframes <= max_frames:
+                return wav_path
+            src.setpos(params.nframes - max_frames)
+            tail = src.readframes(max_frames)
+        trimmed = wav_path.with_name(wav_path.stem + "-trimmed.wav")
+        with wave.open(str(trimmed), "wb") as dst:
+            dst.setparams(params)
+            dst.writeframes(tail)
+        os.chmod(trimmed, 0o600)
+        trimmed.replace(wav_path)
+    except Exception:
+        pass
+    return wav_path
+
+
+def _write_pcm_wav(wav_path: Path, pcm: bytes, rate: int = HF_RATE) -> None:
+    ensure_runtime_dirs()
+    fd = os.open(
+        wav_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600
+    )
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as raw_f, wave.open(raw_f, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm)
+
+
+def transcribe_wav(wav_path: Path) -> tuple[str | None, str | None]:
+    wav_path = _clamp_wav_duration(wav_path, MAX_VOICE_SECONDS)
+    res = subprocess.run(
+        [SUPERWHISPER_BIN, "transcribe", str(wav_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None, (res.stderr.strip() or res.stdout.strip() or "superwhisper transcribe failed")
+    try:
+        payload = json.loads(res.stdout.strip())
+    except json.JSONDecodeError:
+        return None, f"invalid superwhisper reply: {res.stdout.strip()}"
+    if not payload.get("ok"):
+        return None, str(payload.get("error") or "failed to start transcription")
+    sid = payload.get("session_id")
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        st = subprocess.run(
+            [SUPERWHISPER_BIN, "status"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if st.returncode == 0:
+            try:
+                info = json.loads(st.stdout)
+                last = info.get("last") or {}
+                if sid is not None and last.get("session_id") == sid:
+                    text = (last.get("text") or "").strip()
+                    err = last.get("error")
+                    if text:
+                        return text, None
+                    return None, str(err or _tr("No speech detected", "Nenhuma fala detectada"))
+            except json.JSONDecodeError:
+                pass
+        time.sleep(0.08)
+    return None, _tr("Local transcription timed out", "Tempo esgotado na transcrição local")
+
+
+def stop_and_send() -> int:
+    pid = current_recorder_pid()
+    if pid is None:
+        set_voice_state("idle", recording=False, speaking=False)
+        return 0
+    if read_json(VOICE_STATE_PATH).get("phase") == "transcribing":
+        return 0
+    try:
+        os.kill(pid, signal.SIGUSR1)
+    except OSError:
+        VOICE_PID_PATH.unlink(missing_ok=True)
+        return 0
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline and pid_alive(pid):
+        time.sleep(0.05)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Continuous Hands-Free Mode
+# ---------------------------------------------------------------------------
+def _wake_hint(settings: dict) -> str:
+    if not settings["wake_word_enabled"]:
+        return ""
+    words = settings["wake_words"]
+    return words[0].title() if words else "Hey Do"
+
+
+def start_handsfree() -> int:
+    if not voice_available():
+        set_voice_state(
+            "idle",
+            recording=False,
+            error=_tr(
+                "Hands-Free requires Superwhisper + pw-record",
+                "Mãos-Livres requer Superwhisper + pw-record",
+            ),
+        )
+        return 1
+    if current_handsfree_pid() is not None:
+        return 0
+    if not daemon_reachable() and not start_daemon():
+        return 1
+    log_f = _rotate_and_open_log(HF_LOG_PATH)
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "handsfree-run"],
+        stdin=subprocess.DEVNULL,
+        stdout=log_f,
+        stderr=log_f,
+        start_new_session=True,
+        close_fds=True,
+    )
+    log_f.close()
+    _write_pid_0600(HF_PID_PATH, proc.pid)
+    set_handsfree_state(True, "standby", wake_hint=_wake_hint(load_handsfree_settings()))
+    return 0
+
+
+def stop_handsfree() -> int:
+    pid = current_handsfree_pid()
+    if pid is not None:
+        _terminate_pid(pid, process_group=True)
+    HF_PID_PATH.unlink(missing_ok=True)
+    HF_WAV_PATH.unlink(missing_ok=True)
+    set_handsfree_state(False, "off")
+    return 0
+
+
+def run_handsfree_loop() -> int:
+    _write_pid_0600(HF_PID_PATH, os.getpid())
+    settings = load_handsfree_settings()
+    wake_hint = _wake_hint(settings)
+    followup_s = settings["followup_s"]
+    stop_flag = False
+
+    def _on_signal(_signum, _frame):
+        nonlocal stop_flag
+        stop_flag = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    rec = subprocess.Popen(
+        [
+            "pw-record",
+            "--raw",
+            "--rate",
+            str(HF_RATE),
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--latency",
+            "40ms",
+            "-",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert rec.stdout is not None
+    fd = rec.stdout.fileno()
+    os.set_blocking(fd, False)
+
+    vad = EnergyVAD(
+        rate=HF_RATE,
+        hangover_ms=settings["pause_ms"],
+        max_utterance_s=min(HF_MAX_UTTERANCE_S, float(settings["max_seconds"])),
+    )
+    pcm_buf = bytearray()
+    followup_until = 0.0
+    last_transcribe_t = 0.0
+    prev_daemon_state = "idle"
+    spoke_during_task = False
+    last_say_seen = ""
+    notice = ""
+    notice_ts = 0.0
+    last_state_write = 0.0
+    offline_since = 0.0
+
+    def publish(status: str, *, force: bool = False) -> None:
+        nonlocal last_state_write, notice, notice_ts
+        now = time.monotonic()
+        if notice and (time.time() - notice_ts) > 4.5:
+            notice = ""
+            notice_ts = 0.0
+        if not force and (now - last_state_write) < 0.2:
+            return
+        last_state_write = now
+        left = int(math.ceil(max(0.0, followup_until - now)))
+        set_handsfree_state(
+            True,
+            status,
+            followup_left=left,
+            wake_hint=wake_hint,
+            notice=notice,
+            notice_ts=notice_ts,
+        )
+
+    publish("standby", force=True)
+
+    try:
+        while not stop_flag and rec.poll() is None:
+            now = time.monotonic()
+            daemon = read_json(DAEMON_STATE_PATH)
+            d_state = daemon.get("state", "offline")
+            if d_state == "offline" and not daemon_reachable():
+                if offline_since == 0.0:
+                    offline_since = now
+                elif now - offline_since > 6.0:
+                    break
+            else:
+                offline_since = 0.0
+
+            busy = d_state in ("thinking", "acting", "confirming")
+            vad.hangover_ms = (
+                min(settings["pause_ms"], HF_BUSY_HANGOVER_MS) if busy else settings["pause_ms"]
+            )
+            if vad.active and busy:
+                spoke_during_task = True
+            if prev_daemon_state in ("thinking", "acting", "confirming") and d_state == "idle":
+                say = daemon.get("last_say", "") or ""
+                followup_until = max(followup_until, now + followup_s + (10.0 if "?" in say else 0.0))
+            last_say = daemon.get("last_say", "") or ""
+            if last_say and last_say != last_say_seen and "?" in last_say:
+                last_say_seen = last_say
+                followup_until = max(followup_until, now + followup_s + 10.0)
+            prev_daemon_state = d_state
+
+            if current_recorder_pid() is not None:
+                vad.reset()
+                pcm_buf.clear()
+                time.sleep(0.15)
+                continue
+
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready:
+                status = (
+                    "active_bargein" if busy else ("followup" if now < followup_until else "standby")
+                )
+                publish(status)
+                continue
+
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            pcm_buf.extend(chunk)
+
+            while len(pcm_buf) >= HF_CHUNK_BYTES:
+                frame = bytes(pcm_buf[:HF_CHUNK_BYTES])
+                del pcm_buf[:HF_CHUNK_BYTES]
+                for kind, audio_pcm in vad.feed(frame):
+                    if kind == "start":
+                        spoke_during_task = busy
+                        publish("hearing", force=True)
+                    elif kind == "end":
+                        was_midtask = spoke_during_task or busy
+                        spoke_during_task = False
+                        dur_s = len(audio_pcm) / 2.0 / HF_RATE
+                        base = (
+                            "active_bargein"
+                            if busy
+                            else ("followup" if time.monotonic() < followup_until else "standby")
+                        )
+                        if (
+                            dur_s < HF_MIN_UTTERANCE_S
+                            or (time.monotonic() - last_transcribe_t) < HF_TRANSCRIBE_COOLDOWN_S
+                        ):
+                            publish(base, force=True)
+                            continue
+
+                        publish("transcribing", force=True)
+                        last_transcribe_t = time.monotonic()
+                        try:
+                            _write_pcm_wav(HF_WAV_PATH, audio_pcm, HF_RATE)
+                            text, _err = transcribe_wav(HF_WAV_PATH)
+                        finally:
+                            HF_WAV_PATH.unlink(missing_ok=True)
+                        pcm_buf.clear()
+                        while True:
+                            r_drain, _, _ = select.select([fd], [], [], 0)
+                            if not r_drain:
+                                break
+                            try:
+                                if not os.read(fd, 8192):
+                                    break
+                            except BlockingIOError:
+                                break
+                        vad.reset()
+
+                        cleaned = clean_transcript(text or "")
+                        if not cleaned:
+                            publish(base, force=True)
+                            continue
+
+                        live_daemon = read_json(DAEMON_STATE_PATH)
+                        live_d_state = live_daemon.get("state", "idle")
+                        live_busy = live_d_state in ("thinking", "acting", "confirming")
+                        now2 = time.monotonic()
+                        if (
+                            prev_daemon_state in ("thinking", "acting", "confirming")
+                            and live_d_state == "idle"
+                        ):
+                            say = live_daemon.get("last_say", "") or ""
+                            followup_until = max(
+                                followup_until, now2 + followup_s + (10.0 if "?" in say else 0.0)
+                            )
+                        prev_daemon_state = live_d_state
+
+                        if live_busy or was_midtask:
+                            matched, rem = match_wake_word(cleaned, settings["wake_words"])
+                            cmd_text = rem if (matched and rem) else cleaned
+                            ok, msg = send_or_steer(
+                                cmd_text,
+                                chained_from_recent=(was_midtask and not live_busy),
+                                source="handsfree",
+                            )
+                            if ok:
+                                followup_until = max(followup_until, now2 + followup_s)
+                                if msg:
+                                    notice, notice_ts = msg, time.time()
+                            publish("active_bargein" if live_busy else "followup", force=True)
+                            continue
+
+                        if now2 < followup_until or not settings["wake_word_enabled"]:
+                            if is_stop_command(cleaned):
+                                followup_until = 0.0
+                                notice, notice_ts = _tr("Standby", "Em espera"), time.time()
+                                publish("standby", force=True)
+                                continue
+                            matched, rem = match_wake_word(cleaned, settings["wake_words"])
+                            cmd_text = rem if matched else cleaned
+                            if matched and not cmd_text:
+                                followup_until = now2 + 15.0
+                                notice = _tr("Yes, I'm listening!", "Sim, pode falar!")
+                                notice_ts = time.time()
+                                publish("followup", force=True)
+                                continue
+                            if cmd_text:
+                                ok, msg = send_or_steer(cmd_text, source="handsfree")
+                                if ok:
+                                    followup_until = now2 + followup_s
+                                    if msg:
+                                        notice, notice_ts = msg, time.time()
+                            publish("followup", force=True)
+                            continue
+
+                        matched, rem = match_wake_word(cleaned, settings["wake_words"])
+                        print(
+                            f"[{time.strftime('%H:%M:%S')}] standby dur={dur_s:.2f}s wake={matched}",
+                            flush=True,
+                        )
+                        if not matched:
+                            publish("standby", force=True)
+                            continue
+                        if not rem:
+                            followup_until = now2 + 15.0
+                            notice = _tr("Yes, I'm listening!", "Sim, pode falar!")
+                            notice_ts = time.time()
+                            publish("followup", force=True)
+                            continue
+                        ok, msg = send_or_steer(rem, source="handsfree")
+                        if ok:
+                            followup_until = now2 + followup_s
+                            if msg:
+                                notice, notice_ts = msg, time.time()
+                        publish("followup", force=True)
+
+            if not vad.active:
+                status = (
+                    "active_bargein"
+                    if busy
+                    else ("followup" if time.monotonic() < followup_until else "standby")
+                )
+                publish(status)
+    finally:
+        if rec.poll() is None:
+            rec.terminate()
+            try:
+                rec.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                rec.kill()
+        HF_WAV_PATH.unlink(missing_ok=True)
+        if _read_live_pid(HF_PID_PATH) == os.getpid():
+            HF_PID_PATH.unlink(missing_ok=True)
+        set_handsfree_state(False, "off")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Combined State for Omarchy Bar Widget
+# ---------------------------------------------------------------------------
+def combined_state() -> dict:
+    running = daemon_reachable()
+    daemon = read_json(DAEMON_STATE_PATH) if running else {}
+    voice = read_json(VOICE_STATE_PATH)
+    rec_alive = current_recorder_pid() is not None
+    hf_alive = current_handsfree_pid() is not None
+    hf = read_json(HF_STATE_PATH) if hf_alive else {}
+
+    voice_phase = voice.get("phase", "idle")
+    if voice_phase in ("listening", "transcribing") and not rec_alive:
+        voice_phase = "idle"
+    is_recording = rec_alive and voice_phase == "listening"
+    is_speaking = is_recording and bool(voice.get("speaking", False))
+    voice_error = voice.get("error", "")
+    if voice_error and (time.time() - float(voice.get("updated", 0))) > 6.0:
+        voice_error = ""
+
+    hf_status = hf.get("status", "standby") if hf_alive else "off"
+    hf_notice = hf.get("notice", "") if hf_alive else ""
+    if hf_notice and (time.time() - float(hf.get("notice_ts", 0))) > 4.5:
+        hf_notice = ""
+
+    daemon_state = daemon.get("state", "offline") if running else "offline"
+    if voice_phase in ("starting", "listening", "transcribing"):
+        effective = voice_phase
+    elif daemon_state in ("thinking", "acting", "confirming"):
+        effective = daemon_state
+    elif hf_alive and hf_status in ("hearing", "transcribing"):
+        effective = "listening" if hf_status == "hearing" else "transcribing"
+    else:
+        effective = daemon_state
+
+    q = read_queue() if running else []
+    if not running and str(QUEUE_PATH) and QUEUE_PATH.exists():
+        clear_queue()
+    return {
+        "running": running,
+        "state": effective,
+        "daemon_state": daemon_state,
+        "voice_phase": voice_phase,
+        "recording": is_recording,
+        "speaking": is_speaking,
+        "handsfree": hf_alive,
+        "handsfree_status": hf_status,
+        "handsfree_followup": int(hf.get("followup_left", 0)) if hf_alive else 0,
+        "handsfree_notice": hf_notice,
+        "wake_hint": hf.get("wake_hint", "") if hf_alive else _wake_hint(load_handsfree_settings()),
+        "queue_count": len(q),
+        "queue_preview": q[0]["text"] if q else "",
+        "queue_items": [item["text"] for item in q[:3]],
+        "mode": daemon.get("mode", "guide") if running else "offline",
+        "label": daemon.get("label", "") if running else "",
+        "last_request": daemon.get("last_request", "") or voice.get("text", ""),
+        "last_say": daemon.get("last_say", "") if running else "",
+        "last_error": voice_error or (daemon.get("last_error", "") if running else ""),
+        "error_code": daemon.get("error_code", "") if running else "",
+        "steps_total": int(daemon.get("steps_total", 0)) if running else 0,
+        "pending_approval": daemon.get("pending_approval") if running else None,
+        "done_summary": daemon.get("done_summary", "") if running else "",
+        "answer_card": daemon.get("answer_card", "") if running else "",
+        "drawings": daemon.get("drawings", []) if running else [],
+        "active_cursor": daemon.get("active_cursor") if running else None,
+        "voice_available": voice_available(),
+        "lang": detect_lang(),
+    }
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "state"
+    if cmd == "toggle":
+        return stop_and_send() if current_recorder_pid() is not None else start_recording()
+    if cmd == "start":
+        return start_recording()
+    if cmd == "stop":
+        return stop_and_send()
+    if cmd == "voice-run":
+        return run_voice_once_loop()
+    if cmd == "cancel":
+        return cancel_recording()
+    if cmd == "send":
+        text = " ".join(sys.argv[2:]).strip()
+        ok, _msg = send_or_steer(text, source="popup")
+        return 0 if ok else 1
+    if cmd == "handsfree-start":
+        return start_handsfree()
+    if cmd == "handsfree-stop":
+        return stop_handsfree()
+    if cmd == "handsfree-toggle":
+        return stop_handsfree() if current_handsfree_pid() is not None else start_handsfree()
+    if cmd == "handsfree-run":
+        return run_handsfree_loop()
+    if cmd == "queue-run":
+        return run_queue_watcher()
+    if cmd == "queue-clear":
+        clear_queue()
+        stop_queue_watcher()
+        return 0
+    if cmd == "daemon-start":
+        return 0 if start_daemon() else 1
+    if cmd == "daemon-stop":
+        stop_daemon()
+        return 0
+    if cmd == "daemon-toggle":
+        if daemon_reachable():
+            stop_daemon()
+            return 0
+        return 0 if start_daemon() else 1
+    if cmd == "state":
+        print(json.dumps(combined_state(), ensure_ascii=False))
+        return 0
+    print(f"unknown command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
