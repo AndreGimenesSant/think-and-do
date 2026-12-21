@@ -26,7 +26,9 @@ static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 const REMOTE_DESKTOP_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
 const GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
@@ -56,6 +58,7 @@ impl std::fmt::Display for PortalError {
 impl std::error::Error for PortalError {}
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub struct ScreenCastSession {
     pub conn: Connection,
     pub session_path: OwnedObjectPath,
@@ -240,6 +243,7 @@ fn register_app_best_effort(conn: &Connection, id: &str) {
 }
 
 /// Acquire a ScreenCast session (optionally paired with RemoteDesktop fallback input).
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub fn open_screencast(
     want_remote_desktop: bool,
     cancel: &AtomicBool,
@@ -410,6 +414,7 @@ pub fn open_screencast(
     })
 }
 
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 fn start_portal_session(
     conn: &Connection,
     unique: &str,
@@ -428,6 +433,7 @@ fn start_portal_session(
     wait_response(conn, &start_path, start_iter, PORTAL_PICKER_TIMEOUT, cancel)
 }
 
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 fn select_sources(
     conn: &Connection,
     unique: &str,
@@ -458,6 +464,7 @@ fn select_sources(
     Ok(())
 }
 
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 fn extract_first_stream(
     results: &HashMap<String, OwnedValue>,
 ) -> Result<(u32, Option<(i32, i32)>, Option<(i32, i32)>), PortalError> {
@@ -674,6 +681,7 @@ fn extract_trigger_description(results: &HashMap<String, OwnedValue>, target_id:
 }
 
 /// Fallback `org.freedesktop.portal.RemoteDesktop` input backend.
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub struct RemoteDesktopInput {
     conn: Connection,
     session_path: OwnedObjectPath,
@@ -683,6 +691,7 @@ pub struct RemoteDesktopInput {
     held_keysyms: Vec<i32>,
 }
 
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 impl RemoteDesktopInput {
     pub fn new(conn: Connection, session_path: OwnedObjectPath, node_id: u32) -> Self {
         Self {
@@ -882,6 +891,7 @@ impl Drop for RemoteDesktopInput {
     }
 }
 
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 fn named_to_keysym(name: &str, _km: &mut KeymapState) -> Result<i32, InputError> {
     let lower = name.trim().to_ascii_lowercase();
     let sym = match lower.as_str() {

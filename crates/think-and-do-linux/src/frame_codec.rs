@@ -4,6 +4,7 @@ use crate::protocol::MAX_JPEG_BYTES;
 use jpeg_encoder::{ColorType, Encoder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub enum RawPixelFormat {
     Bgrx,
     Bgra,
@@ -152,6 +153,73 @@ pub fn encode_jpeg_rgb(
     Ok(buf)
 }
 
+/// Extract exact `(width, height)` from a JPEG byte slice by scanning SOF markers without decoding pixels.
+pub fn parse_jpeg_dimensions(jpeg: &[u8]) -> Result<(u32, u32), FrameError> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return Err(FrameError::InvalidDimensions);
+    }
+    let mut pos = 2usize;
+    while pos < jpeg.len() {
+        if jpeg[pos] != 0xFF {
+            return Err(FrameError::InvalidDimensions);
+        }
+        while pos < jpeg.len() && jpeg[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= jpeg.len() {
+            return Err(FrameError::InvalidDimensions);
+        }
+        let marker = jpeg[pos];
+        pos += 1;
+
+        match marker {
+            // EOI or start of scan before any SOF frame header.
+            0xD9 | 0xDA | 0x00 => return Err(FrameError::InvalidDimensions),
+            // Standalone markers with no length field.
+            0x01 | 0xD0..=0xD8 => continue,
+            _ => {}
+        }
+
+        if pos + 2 > jpeg.len() {
+            return Err(FrameError::InvalidDimensions);
+        }
+        let seg_len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > jpeg.len() {
+            return Err(FrameError::InvalidDimensions);
+        }
+
+        let is_sof = matches!(
+            marker,
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
+        );
+        if is_sof {
+            if seg_len < 7 {
+                return Err(FrameError::InvalidDimensions);
+            }
+            let height = u16::from_be_bytes([jpeg[pos + 3], jpeg[pos + 4]]) as u32;
+            let width = u16::from_be_bytes([jpeg[pos + 5], jpeg[pos + 6]]) as u32;
+            if width == 0 || height == 0 {
+                return Err(FrameError::InvalidDimensions);
+            }
+            return Ok((width, height));
+        }
+
+        pos += seg_len;
+    }
+    Err(FrameError::InvalidDimensions)
+}
+
 /// Convert raw frame -> downscale to `max_frame_width` -> JPEG (`Q70`, fallback `Q55` for cap).
 pub fn encode_frame_within_cap(
     src: &[u8],
@@ -226,5 +294,38 @@ mod tests {
         assert_eq!(encoded.quality, 70);
         assert_eq!(encoded.captured_ms, 42);
         assert!(encoded.jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    }
+
+    #[test]
+    fn parse_jpeg_dimensions_roundtrip_and_rejects_bad_inputs() {
+        let rgb = vec![120u8; 64 * 37 * 3];
+        let jpeg = encode_jpeg_rgb(&rgb, 64, 37, 70).unwrap();
+        assert_eq!(parse_jpeg_dimensions(&jpeg), Ok((64, 37)));
+
+        // Minimal SOF2 (progressive) header with APP0 marker before it.
+        let progressive = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0 (len 4)
+            0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x02, 0xD0, 0x05, 0x00, 0x01, 0x01, 0x11, 0x00,
+        ];
+        assert_eq!(parse_jpeg_dimensions(&progressive), Ok((1280, 720)));
+
+        assert_eq!(parse_jpeg_dimensions(&[]), Err(FrameError::InvalidDimensions));
+        assert_eq!(
+            parse_jpeg_dimensions(&[0x00, 0x01, 0x02, 0x03]),
+            Err(FrameError::InvalidDimensions)
+        );
+        assert_eq!(
+            parse_jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x05, 0x08, 0x00, 0x01]),
+            Err(FrameError::InvalidDimensions)
+        );
+        assert_eq!(
+            parse_jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]),
+            Err(FrameError::InvalidDimensions)
+        );
+        assert_eq!(
+            parse_jpeg_dimensions(&jpeg[..8]),
+            Err(FrameError::InvalidDimensions)
+        );
     }
 }

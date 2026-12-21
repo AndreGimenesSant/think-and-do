@@ -228,7 +228,7 @@ BarWidget {
 
   function stateLabel() {
     switch (root.agentState) {
-      case "starting": return tr("Select your display...", "Selecione seu monitor...")
+      case "starting": return root.labelText !== "" ? root.labelText : tr("Starting...", "Iniciando...")
       case "listening":
         if (root.recording) {
           return root.speaking

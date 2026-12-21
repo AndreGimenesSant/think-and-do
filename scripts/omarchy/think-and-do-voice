@@ -2095,6 +2095,13 @@ def _read_last_daemon_error() -> str:
     return _tr("Host daemon exited during startup", "O daemon encerrou durante a inicialização")
 
 
+def _zero_picker_capture_likely(env: dict[str, str] | None = None) -> bool:
+    source_env = env if env is not None else build_daemon_env()
+    return bool(source_env.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip()) and bool(
+        shutil.which("grim", path=source_env.get("PATH")) or Path("/usr/bin/grim").is_file()
+    )
+
+
 def daemon_reachable() -> bool:
     reply = control_call({"op": "status"}, timeout_s=0.35)
     return bool(reply and reply.get("ok"))
@@ -2138,10 +2145,14 @@ def start_daemon() -> bool:
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        daemon_env = build_daemon_env()
+        zero_picker = _zero_picker_capture_likely(daemon_env)
         set_voice_state(
             "starting",
             recording=False,
-            text=_tr("Select your display...", "Selecione seu monitor..."),
+            text=_tr("Starting...", "Iniciando...")
+            if zero_picker
+            else _tr("Select your display...", "Selecione seu monitor..."),
         )
         log_f = _rotate_and_open_log(DAEMON_LOG_PATH)
         proc = subprocess.Popen(
@@ -2149,7 +2160,7 @@ def start_daemon() -> bool:
             stdin=subprocess.DEVNULL,
             stdout=log_f,
             stderr=log_f,
-            env=build_daemon_env(),
+            env=daemon_env,
             start_new_session=True,
             close_fds=True,
         )
@@ -2165,7 +2176,7 @@ def start_daemon() -> bool:
                 DAEMON_PID_PATH.unlink(missing_ok=True)
                 set_voice_state("idle", recording=False, error=_read_last_daemon_error())
                 return False
-            time.sleep(0.15)
+            time.sleep(0.025 if zero_picker else 0.15)
         _terminate_pid(proc.pid, process_group=True)
         DAEMON_PID_PATH.unlink(missing_ok=True)
         set_voice_state(
@@ -2291,6 +2302,12 @@ def send_or_steer(
             return False, _tr("Could not start daemon", "Não foi possível iniciar o daemon")
         daemon = read_json(DAEMON_STATE_PATH)
         d_state = daemon.get("state", "idle")
+        if d_state == "starting" and _zero_picker_capture_likely():
+            settle_deadline = time.monotonic() + 2.0
+            while d_state == "starting" and time.monotonic() < settle_deadline:
+                time.sleep(0.05)
+                daemon = read_json(DAEMON_STATE_PATH)
+                d_state = daemon.get("state", "idle")
     if d_state == "starting":
         return False, _tr("Select your display first", "Selecione seu monitor primeiro")
 
@@ -3308,7 +3325,8 @@ def combined_state() -> dict:
         "queue_preview": q[0]["text"] if q else "",
         "queue_items": [item["text"] for item in q[:3]],
         "mode": daemon.get("mode", "guide") if running else "offline",
-        "label": daemon.get("label", "") if running else "",
+        "label": (daemon.get("label", "") if running else "")
+        or (voice.get("text", "") if effective == "starting" else ""),
         "last_request": daemon.get("last_request", "") or voice.get("text", ""),
         "last_say": daemon.get("last_say", "") if running else "",
         "expects_reply": bool(daemon.get("expects_reply", False)) if running else False,

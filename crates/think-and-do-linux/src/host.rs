@@ -1,9 +1,12 @@
 //! CLI parsing, `control.sock` client, and the 50 ms persistent host daemon event loop.
 
+use crate::grim_capture::{is_zero_picker_likely, GrimCapture};
 use crate::hyprland::{cursor_exceeded_threshold, query_activewindow, query_cursorpos, query_window_count};
 use crate::overlay::{OverlayStore, PendingApproval};
 use crate::pipewire_stream::{FakeFrameSource, FrameSource};
-use crate::portal_rules::{resolve_stream_bounds, StreamBounds};
+use crate::portal_rules::StreamBounds;
+use crate::portals::GlobalStopMonitor;
+use crate::wl_input::WaylandVirtualInput;
 use crate::protocol::{
     build_envelope, chmod_0600, decode_control_request, decode_envelope, encode_control_reply,
     encode_envelope, ensure_runtime_paths, error_code, make_screen_frame_body, now_ms,
@@ -623,22 +626,75 @@ fn init_real_backends(
     paths: &RuntimePaths,
     cancel: &AtomicBool,
 ) -> Result<HostBackends, String> {
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let mut keep_alive: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+
+    let native_wl = if args.allow_drive {
+        WaylandVirtualInput::connect(&paths.root).ok()
+    } else {
+        None
+    };
+    let need_rd = args.allow_drive && native_wl.is_none();
+
+    // Fast zero-picker path: native Hyprland + grim stdout capture when RemoteDesktop isn't needed.
+    if !need_rd {
+        if let Some(grim) = GrimCapture::probe() {
+            match grim.encode_latest(args.max_frame_width, 65) {
+                Ok(_) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(format!(
+                            "{}: startup cancelled",
+                            error_code::PORTAL_CANCELLED
+                        ));
+                    }
+                    if args.allow_drive {
+                        match GlobalStopMonitor::start(stop_tx.clone(), cancel) {
+                            Ok(monitor) => keep_alive.push(Box::new(monitor)),
+                            Err(e) if e.code == error_code::PORTAL_CANCELLED => {
+                                return Err(format!("{}: {}", e.code, e.message));
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: global stop shortcut unavailable ({e}); continuing with control.sock/UI stop and mouse takeover"
+                                );
+                            }
+                        }
+                    }
+                    let bounds = grim.current_bounds().unwrap_or(StreamBounds {
+                        origin_x: 0.0,
+                        origin_y: 0.0,
+                        width: 1280.0,
+                        height: 832.0,
+                    });
+                    let input: Box<dyn InputBackend + Send> = if !args.allow_drive {
+                        Box::new(ReadOnlyInput)
+                    } else if let Some(wl) = native_wl {
+                        Box::new(wl)
+                    } else {
+                        unreachable!("need_rd is false when allow_drive is true only if native_wl is Some")
+                    };
+                    return Ok(HostBackends {
+                        frame_source: Box::new(grim),
+                        input,
+                        stream_bounds: bounds,
+                        stop_rx,
+                        _keep_alive: keep_alive,
+                    });
+                }
+                Err(err) => {
+                    eprintln!(
+                        "warning: grim zero-picker capture probe failed ({err}); falling back to ScreenCast portal"
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "pipewire")]
     {
         use crate::pipewire_stream::PipeWireCapture;
-        use crate::portal_rules::PIPEWIRE_FIRST_FRAME_TIMEOUT;
-        use crate::portals::{open_screencast, GlobalStopMonitor, RemoteDesktopInput};
-        use crate::wl_input::WaylandVirtualInput;
-
-        let (stop_tx, stop_rx) = mpsc::channel();
-        let mut keep_alive: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
-
-        let native_wl = if args.allow_drive {
-            WaylandVirtualInput::connect(&paths.root).ok()
-        } else {
-            None
-        };
-        let need_rd = args.allow_drive && native_wl.is_none();
+        use crate::portal_rules::{resolve_stream_bounds, PIPEWIRE_FIRST_FRAME_TIMEOUT};
+        use crate::portals::{open_screencast, RemoteDesktopInput};
 
         // Always open ScreenCast FIRST so GlobalShortcuts never blocks or prevents the display picker.
         let sc =
@@ -699,8 +755,8 @@ fn init_real_backends(
 
     #[cfg(not(feature = "pipewire"))]
     {
-        let _ = (args, paths, cancel);
-        Err("compiled without 'pipewire' feature; pass --fake for headless tests".to_string())
+        let _ = (stop_tx, stop_rx, keep_alive, native_wl, need_rd);
+        Err("grim zero-picker capture unavailable and compiled without 'pipewire' feature; pass --fake for headless tests".to_string())
     }
 }
 
@@ -751,7 +807,13 @@ pub fn run_daemon(args: &CliArgs) -> Result<(), String> {
         engine = Some(eng);
     } else {
         overlay.snapshot.state = "starting".to_string();
-        overlay.snapshot.label = if ui_lang == "pt" {
+        overlay.snapshot.label = if is_zero_picker_likely() {
+            if ui_lang == "pt" {
+                "Iniciando...".to_string()
+            } else {
+                "Starting...".to_string()
+            }
+        } else if ui_lang == "pt" {
             "Selecione seu monitor na tela...".to_string()
         } else {
             "Select your display...".to_string()
@@ -1528,11 +1590,15 @@ fn handle_engine_message(
             }
             overlay.snapshot.state = "acting".to_string();
             overlay.mark_dirty();
+            let active_bounds = backends
+                .frame_source
+                .current_bounds()
+                .unwrap_or(backends.stream_bounds);
             let stream_rect = OutputRect {
-                origin_x: backends.stream_bounds.origin_x,
-                origin_y: backends.stream_bounds.origin_y,
-                width: backends.stream_bounds.width,
-                height: backends.stream_bounds.height,
+                origin_x: active_bounds.origin_x,
+                origin_y: active_bounds.origin_y,
+                width: active_bounds.width,
+                height: active_bounds.height,
             };
             let mut prev_step_kind: Option<&str> = None;
             let fw = batch.frame_size[0].max(1) as f64;
@@ -1664,13 +1730,17 @@ fn publish_frame(
     } else {
         query_cursorpos().map(|(x, y)| (x as f64, y as f64))
     };
+    let active_bounds = backends
+        .frame_source
+        .current_bounds()
+        .unwrap_or(backends.stream_bounds);
     let body = make_screen_frame_body(
         *frame_seq,
         1,
         encoded.width,
         encoded.height,
-        backends.stream_bounds.width,
-        backends.stream_bounds.height,
+        active_bounds.width,
+        active_bounds.height,
         encoded.captured_ms,
         reason,
         &encoded.jpeg,

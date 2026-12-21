@@ -324,6 +324,43 @@ class TestCombinedStateAndConfig:
         finally:
             srv.close()
 
+    def test_zero_picker_env_and_starting_label_fallback(self, tmp_path, monkeypatch):
+        assert vf._zero_picker_capture_likely({"HYPRLAND_INSTANCE_SIGNATURE": ""}) is False
+        stub_bin = tmp_path / "bin"
+        stub_bin.mkdir()
+        grim = stub_bin / "grim"
+        grim.write_text("#!/bin/sh\nexit 0\n")
+        grim.chmod(0o755)
+        assert (
+            vf._zero_picker_capture_likely(
+                {"HYPRLAND_INSTANCE_SIGNATURE": "sig_1", "PATH": str(stub_bin)}
+            )
+            is True
+        )
+
+        srv = _MockControlServer()
+        try:
+            paths = _patch_runtime(monkeypatch, tmp_path, srv.sock_path)
+            paths["daemon"].write_text(
+                json.dumps({"state": "starting", "mode": "drive", "label": ""})
+            )
+            paths["voice"].write_text(json.dumps({"phase": "starting", "text": "Starting..."}))
+            monkeypatch.setattr(vf, "current_recorder_pid", lambda: None)
+            monkeypatch.setattr(vf, "current_handsfree_pid", lambda: None)
+            st = vf.combined_state()
+            assert st["state"] == "starting"
+            assert st["label"] == "Starting..."
+
+            paths["daemon"].write_text(
+                json.dumps(
+                    {"state": "starting", "mode": "drive", "label": "Select your display..."}
+                )
+            )
+            st2 = vf.combined_state()
+            assert st2["label"] == "Select your display..."
+        finally:
+            srv.close()
+
     def test_trimmed_voice_toml_schema_and_20s_hard_cap(self, tmp_path):
         cfg_file = tmp_path / "config.toml"
         cfg_file.write_text(

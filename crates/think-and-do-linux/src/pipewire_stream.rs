@@ -1,10 +1,16 @@
 //! Background PipeWire SHM video capture thread (newest-frame slot only) + fake source.
 
 use crate::frame_codec::{encode_frame_within_cap, EncodedFrame, RawPixelFormat};
+use crate::portal_rules::StreamBounds;
 use crate::protocol::now_ms;
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(feature = "pipewire")]
+use std::sync::Arc;
+#[cfg(feature = "pipewire")]
+use std::sync::{Condvar, Mutex};
+#[cfg(feature = "pipewire")]
 use std::time::Duration;
 
+#[cfg(feature = "pipewire")]
 #[derive(Debug, Clone)]
 pub struct RawFrame {
     pub width: u32,
@@ -15,12 +21,14 @@ pub struct RawFrame {
     pub captured_ms: u64,
 }
 
+#[cfg(feature = "pipewire")]
 #[derive(Default)]
 pub struct LatestFrameSlot {
     inner: Mutex<Option<RawFrame>>,
     ready: Condvar,
 }
 
+#[cfg(feature = "pipewire")]
 impl LatestFrameSlot {
     pub fn store(&self, frame: RawFrame) {
         if let Ok(mut guard) = self.inner.lock() {
@@ -45,7 +53,11 @@ impl LatestFrameSlot {
 
 pub trait FrameSource: Send {
     fn encode_latest(&self, max_frame_width: u32, quality: u8) -> Result<EncodedFrame, String>;
+    #[allow(dead_code)]
     fn raw_dims(&self) -> (u32, u32);
+    fn current_bounds(&self) -> Option<StreamBounds> {
+        None
+    }
 }
 
 /// Deterministic in-memory frame generator for `--fake` mode and tests.

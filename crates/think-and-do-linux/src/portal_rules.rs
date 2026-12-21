@@ -11,14 +11,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 static TOKEN_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 const MAX_RESTORE_TOKEN_LEN: usize = 512;
 
 pub const DEFAULT_APP_ID: &str = "io.thinkanddo.app";
 pub const STOP_SHORTCUT_ID: &str = "think-and-do-stop";
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub const RESTORE_TOKEN_FILENAME: &str = "screencast-restore-token";
 pub const PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub const PORTAL_PICKER_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub const PIPEWIRE_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +83,7 @@ pub fn portal_response_error(resp: PortalResponse) -> Option<(&'static str, Stri
 }
 
 /// Resolve stream bounds, falling back to PipeWire frame dimensions when portal size is missing/0x0.
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub fn resolve_stream_bounds(
     portal_pos: Option<(i32, i32)>,
     portal_size: Option<(i32, i32)>,
@@ -158,6 +164,7 @@ pub fn verify_stop_trigger_with_lua(
 }
 
 /// Resolve the persistent ScreenCast restore token path (`$XDG_STATE_HOME/think-and-do/...`).
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub fn restore_token_path() -> Option<PathBuf> {
     if let Some(state_home) = env::var_os("XDG_STATE_HOME") {
         let p = PathBuf::from(state_home);
@@ -179,6 +186,7 @@ pub fn restore_token_path() -> Option<PathBuf> {
 }
 
 /// Validate a portal `restore_token` before reading from disk or sending over D-Bus.
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub fn sanitize_restore_token(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_RESTORE_TOKEN_LEN {
@@ -191,6 +199,7 @@ pub fn sanitize_restore_token(raw: &str) -> Option<String> {
 }
 
 /// Load a saved ScreenCast restore token, refusing symlinks and non-regular files.
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub fn load_restore_token_from(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -204,6 +213,7 @@ pub fn load_restore_token_from(path: &Path) -> Option<String> {
 }
 
 /// Atomically persist a ScreenCast restore token with mode `0600` (dir `0700`, no symlinks).
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub fn save_restore_token_to(path: &Path, token: &str) -> io::Result<()> {
     let clean = sanitize_restore_token(token)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid restore token"))?;
@@ -261,6 +271,7 @@ pub fn save_restore_token_to(path: &Path, token: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
 pub fn remove_restore_token_at(path: &Path) {
     let _ = fs::remove_file(path);
 }

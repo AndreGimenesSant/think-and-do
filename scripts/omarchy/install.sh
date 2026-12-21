@@ -230,6 +230,10 @@ install_missing_deps() {
     missing_pkgs+=("pipewire" "pipewire-audio")
     missing_desc+=("pipewire/pw-record")
   fi
+  if ! command -v grim >/dev/null 2>&1; then
+    missing_pkgs+=("grim")
+    missing_desc+=("grim (zero-picker Hyprland capture)")
+  fi
 
   if [ "${#missing_pkgs[@]}" -eq 0 ]; then
     green "✓ All required system dependencies are already installed."

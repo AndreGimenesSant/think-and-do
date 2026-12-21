@@ -143,6 +143,7 @@ async def run_doctor_async(
     # Session checks.
     wayland = source_env.get("WAYLAND_DISPLAY", "").strip()
     desktop = source_env.get("XDG_CURRENT_DESKTOP", "").strip()
+    hypr_sig = source_env.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip()
     checks.append(
         CheckItem(
             "wayland",
@@ -150,6 +151,17 @@ async def run_doctor_async(
             f"WAYLAND_DISPLAY={wayland or 'unset'} desktop={desktop or 'unknown'}",
         )
     )
+    if hypr_sig or "hyprland" in desktop.lower():
+        grim_bin = shutil.which("grim")
+        checks.append(
+            CheckItem(
+                "capture",
+                "ok" if grim_bin else "warn",
+                "grim + Hyprland (zero-picker active monitor)"
+                if grim_bin
+                else "grim not installed; falling back to ScreenCast portal picker",
+            )
+        )
 
     # Binaries.
     for tool, required in (("pw-record", False), ("superwhisper", False)):

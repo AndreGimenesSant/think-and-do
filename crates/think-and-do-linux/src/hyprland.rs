@@ -1,5 +1,6 @@
 //! Direct Hyprland Unix-socket IPC client (30 ms timeout) and pure parsers.
 
+use crate::portal_rules::StreamBounds;
 use crate::protocol::ActiveWindowInfo;
 use serde_json::Value;
 use std::env;
@@ -48,6 +49,101 @@ pub fn query_cursorpos() -> Option<(i32, i32)> {
 pub fn query_activewindow() -> Option<ActiveWindowInfo> {
     let raw = ipc_query("j/activewindow")?;
     parse_activewindow(&raw)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorInfo {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub transform: i32,
+    pub focused: bool,
+}
+
+impl MonitorInfo {
+    /// Compute logical bounds in global compositor coordinates, handling 90°/270° rotation.
+    pub fn logical_bounds(&self) -> StreamBounds {
+        let rot = self.transform.rem_euclid(4);
+        let (eff_w, eff_h) = if rot == 1 || rot == 3 {
+            (self.height as f64, self.width as f64)
+        } else {
+            (self.width as f64, self.height as f64)
+        };
+        let scale = if self.scale.is_finite() {
+            self.scale.max(0.1)
+        } else {
+            1.0
+        };
+        StreamBounds {
+            origin_x: self.x as f64,
+            origin_y: self.y as f64,
+            width: eff_w / scale,
+            height: eff_h / scale,
+        }
+    }
+}
+
+pub fn query_focused_monitor() -> Option<MonitorInfo> {
+    let raw = ipc_query("j/monitors")?;
+    parse_focused_monitor(&raw)
+}
+
+/// Parse Hyprland `j/monitors` JSON array, returning the focused enabled monitor (or first enabled).
+pub fn parse_focused_monitor(raw: &str) -> Option<MonitorInfo> {
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    let arr = val.as_array()?;
+    let mut first_enabled: Option<MonitorInfo> = None;
+
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if obj.get("disabled").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let width = obj.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let height = obj.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+        if name.is_empty() || width == 0 || height == 0 {
+            continue;
+        }
+        let x = obj.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let y = obj.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let raw_scale = obj.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+        let scale = if raw_scale.is_finite() {
+            raw_scale.max(0.1)
+        } else {
+            1.0
+        };
+        let transform = obj.get("transform").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let focused = obj.get("focused").and_then(Value::as_bool).unwrap_or(false);
+        let info = MonitorInfo {
+            name,
+            x,
+            y,
+            width,
+            height,
+            scale,
+            transform,
+            focused,
+        };
+        if focused {
+            return Some(info);
+        }
+        if first_enabled.is_none() {
+            first_enabled = Some(info);
+        }
+    }
+
+    first_enabled
 }
 
 pub fn query_window_count() -> Option<usize> {
@@ -463,5 +559,58 @@ hl.bind("SUPER + SHIFT + Escape", hl.dsp.global("io.thinkanddo.app:think-and-do-
             "io.thinkanddo.app",
             "think-and-do-stop"
         ));
+    }
+
+    #[test]
+    fn focused_monitor_hidpi_multimonitor_and_rotation() {
+        let hidpi = r#"[
+            {"name":"eDP-1","x":0,"y":0,"width":2560,"height":1664,"scale":2,"transform":0,"focused":true,"disabled":false}
+        ]"#;
+        let m1 = parse_focused_monitor(hidpi).unwrap();
+        assert_eq!(m1.name, "eDP-1");
+        assert_eq!(
+            m1.logical_bounds(),
+            StreamBounds {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: 1280.0,
+                height: 832.0,
+            }
+        );
+
+        let multi = r#"[
+            {"name":"eDP-1","x":0,"y":0,"width":2560,"height":1664,"scale":2,"transform":0,"focused":false,"disabled":false},
+            {"name":"DP-1","x":1280,"y":-100,"width":1920,"height":1080,"scale":1.5,"transform":0,"focused":true,"disabled":false}
+        ]"#;
+        let m2 = parse_focused_monitor(multi).unwrap();
+        assert_eq!(m2.name, "DP-1");
+        assert_eq!(
+            m2.logical_bounds(),
+            StreamBounds {
+                origin_x: 1280.0,
+                origin_y: -100.0,
+                width: 1280.0,
+                height: 720.0,
+            }
+        );
+
+        let rotated_fallback = r#"[
+            {"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1,"transform":0,"focused":false,"disabled":true},
+            {"name":"DP-2","x":200,"y":300,"width":2560,"height":1440,"scale":2,"transform":1,"focused":false,"disabled":false}
+        ]"#;
+        let m3 = parse_focused_monitor(rotated_fallback).unwrap();
+        assert_eq!(m3.name, "DP-2");
+        assert_eq!(
+            m3.logical_bounds(),
+            StreamBounds {
+                origin_x: 200.0,
+                origin_y: 300.0,
+                width: 720.0,
+                height: 1280.0,
+            }
+        );
+
+        assert!(parse_focused_monitor("[]").is_none());
+        assert!(parse_focused_monitor("not-json").is_none());
     }
 }

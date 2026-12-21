@@ -1,6 +1,7 @@
 //! Think and Do — Wayland-only Linux desktop host binary (`tad.ipc/1`).
 
 mod frame_codec;
+mod grim_capture;
 mod host;
 mod hyprland;
 mod keymap;
