@@ -3,8 +3,10 @@
 use crate::hyprland::{is_hyprland_session, query_bindings_lua, query_binds};
 use crate::keymap::{unicode_to_keysym, KeymapState};
 use crate::portal_rules::{
-    make_request_path, parse_portal_response, portal_response_error, verify_stop_trigger_with_lua,
-    DEFAULT_APP_ID, PORTAL_CALL_TIMEOUT, PORTAL_PICKER_TIMEOUT, STOP_SHORTCUT_ID,
+    load_restore_token_from, make_request_path, parse_portal_response, portal_response_error,
+    remove_restore_token_at, restore_token_path, save_restore_token_to,
+    verify_stop_trigger_with_lua, DEFAULT_APP_ID, PORTAL_CALL_TIMEOUT, PORTAL_PICKER_TIMEOUT,
+    STOP_SHORTCUT_ID,
 };
 use crate::protocol::{error_code, ActionStep, MAX_SLEEP_MS, MAX_TYPE_TEXT_CHARS};
 use crate::wl_input::{button_code, launch_target, map_pointer_to_extent, InputBackend, InputError, OutputRect};
@@ -306,27 +308,86 @@ pub fn open_screencast(
         wait_response(&conn, &dev_path, dev_iter, PORTAL_CALL_TIMEOUT, cancel)?;
     }
 
-    // 3. SelectSources (monitor = 1, multiple = false, cursor_mode = 2 embedded, persist_mode = 2 with fallback retry).
+    // 3. SelectSources (monitor = 1, multiple = false, cursor_mode = 2 embedded, persist_mode = 2,
+    // plus saved restore_token when available so the compositor skips re-prompting the picker).
     check_cancelled(cancel)?;
-    if let Err(err) = select_sources(&conn, &unique, &sc_proxy, session_guard.path(), true, cancel) {
+    let tok_path = restore_token_path();
+    let saved_token = tok_path.as_ref().and_then(|p| load_restore_token_from(p));
+    let mut used_token = false;
+    if saved_token.is_some() {
+        eprintln!("screencast: reusing saved restore_token");
+    }
+    if let Some(ref tok) = saved_token {
+        match select_sources(&conn, &unique, &sc_proxy, session_guard.path(), true, Some(tok), cancel) {
+            Ok(()) => used_token = true,
+            Err(err) if err.code == error_code::PORTAL_CANCELLED => return Err(err),
+            Err(_) => {
+                if let Some(ref p) = tok_path {
+                    remove_restore_token_at(p);
+                }
+                if let Err(err) =
+                    select_sources(&conn, &unique, &sc_proxy, session_guard.path(), true, None, cancel)
+                {
+                    if err.code == error_code::PORTAL_CANCELLED {
+                        return Err(err);
+                    }
+                    select_sources(&conn, &unique, &sc_proxy, session_guard.path(), false, None, cancel)?;
+                }
+            }
+        }
+    } else if let Err(err) =
+        select_sources(&conn, &unique, &sc_proxy, session_guard.path(), true, None, cancel)
+    {
         if err.code == error_code::PORTAL_CANCELLED {
             return Err(err);
         }
-        select_sources(&conn, &unique, &sc_proxy, session_guard.path(), false, cancel)?;
+        select_sources(&conn, &unique, &sc_proxy, session_guard.path(), false, None, cancel)?;
     }
 
     // 4. Start (120 s picker timeout, cancellable every 50 ms).
+    // If a stale restore_token fails Start without user cancellation, drop it and retry once.
     check_cancelled(cancel)?;
-    let start_tok = next_token("st");
-    let start_path = make_request_path(&unique, &start_tok);
-    let start_iter = subscribe_response(&conn, &start_path)?;
-    let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
-    start_opts.insert("handle_token", Value::from(start_tok.as_str()));
-    let start_proxy = rd_proxy.as_ref().unwrap_or(&sc_proxy);
-    let _: OwnedObjectPath = start_proxy
-        .call("Start", &(session_guard.path().as_ref(), "", start_opts))
-        .map_err(|e| PortalError::new(error_code::PIPEWIRE_FAILED, format!("Start: {e}")))?;
-    let start_res = wait_response(&conn, &start_path, start_iter, PORTAL_PICKER_TIMEOUT, cancel)?;
+    let start_res = match start_portal_session(
+        &conn,
+        &unique,
+        rd_proxy.as_ref().unwrap_or(&sc_proxy),
+        session_guard.path(),
+        cancel,
+    ) {
+        Ok(res) => res,
+        Err(err) if used_token && err.code != error_code::PORTAL_CANCELLED => {
+            if let Some(ref p) = tok_path {
+                remove_restore_token_at(p);
+            }
+            eprintln!("screencast: saved restore_token rejected; retrying with picker");
+            select_sources(&conn, &unique, &sc_proxy, session_guard.path(), true, None, cancel)?;
+            start_portal_session(
+                &conn,
+                &unique,
+                rd_proxy.as_ref().unwrap_or(&sc_proxy),
+                session_guard.path(),
+                cancel,
+            )?
+        }
+        Err(err) => return Err(err),
+    };
+
+    if let (Some(ref p), Some(new_tok)) = (
+        &tok_path,
+        start_res
+            .get("restore_token")
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .filter(|s| !s.trim().is_empty()),
+    ) {
+        match save_restore_token_to(p, &new_tok) {
+            Ok(()) => {
+                if saved_token.as_deref() != Some(new_tok.trim()) {
+                    eprintln!("screencast: saved restore_token for automatic reconnect");
+                }
+            }
+            Err(e) => eprintln!("screencast: failed to save restore_token: {e}"),
+        }
+    }
 
     let (node_id, position, size) = extract_first_stream(&start_res)?;
 
@@ -349,12 +410,31 @@ pub fn open_screencast(
     })
 }
 
+fn start_portal_session(
+    conn: &Connection,
+    unique: &str,
+    start_proxy: &Proxy<'_>,
+    session_path: &OwnedObjectPath,
+    cancel: &AtomicBool,
+) -> Result<HashMap<String, OwnedValue>, PortalError> {
+    let start_tok = next_token("st");
+    let start_path = make_request_path(unique, &start_tok);
+    let start_iter = subscribe_response(conn, &start_path)?;
+    let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
+    start_opts.insert("handle_token", Value::from(start_tok.as_str()));
+    let _: OwnedObjectPath = start_proxy
+        .call("Start", &(session_path.as_ref(), "", start_opts))
+        .map_err(|e| PortalError::new(error_code::PIPEWIRE_FAILED, format!("Start: {e}")))?;
+    wait_response(conn, &start_path, start_iter, PORTAL_PICKER_TIMEOUT, cancel)
+}
+
 fn select_sources(
     conn: &Connection,
     unique: &str,
     sc_proxy: &Proxy<'_>,
     session_path: &OwnedObjectPath,
     with_optional_opts: bool,
+    restore_token: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<(), PortalError> {
     let tok = next_token("ss");
@@ -367,6 +447,9 @@ fn select_sources(
     if with_optional_opts {
         opts.insert("cursor_mode", Value::from(2u32)); // embedded
         opts.insert("persist_mode", Value::from(2u32)); // persist until revoked
+        if let Some(rt) = restore_token {
+            opts.insert("restore_token", Value::from(rt));
+        }
     }
     let _: OwnedObjectPath = sc_proxy
         .call("SelectSources", &(session_path.as_ref(), opts))

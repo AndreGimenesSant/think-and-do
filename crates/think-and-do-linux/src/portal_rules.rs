@@ -3,10 +3,20 @@
 
 use crate::hyprland::{has_global_stop_bind, has_lua_global_stop_bind};
 use crate::protocol::error_code;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static TOKEN_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_RESTORE_TOKEN_LEN: usize = 512;
 
 pub const DEFAULT_APP_ID: &str = "io.thinkanddo.app";
 pub const STOP_SHORTCUT_ID: &str = "think-and-do-stop";
+pub const RESTORE_TOKEN_FILENAME: &str = "screencast-restore-token";
 pub const PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PORTAL_PICKER_TIMEOUT: Duration = Duration::from_secs(120);
 pub const PIPEWIRE_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -147,6 +157,114 @@ pub fn verify_stop_trigger_with_lua(
     ))
 }
 
+/// Resolve the persistent ScreenCast restore token path (`$XDG_STATE_HOME/think-and-do/...`).
+pub fn restore_token_path() -> Option<PathBuf> {
+    if let Some(state_home) = env::var_os("XDG_STATE_HOME") {
+        let p = PathBuf::from(state_home);
+        if p.is_absolute() {
+            return Some(p.join("think-and-do").join(RESTORE_TOKEN_FILENAME));
+        }
+    }
+    let home = env::var_os("HOME")?;
+    let p = PathBuf::from(home);
+    if !p.is_absolute() {
+        return None;
+    }
+    Some(
+        p.join(".local")
+            .join("state")
+            .join("think-and-do")
+            .join(RESTORE_TOKEN_FILENAME),
+    )
+}
+
+/// Validate a portal `restore_token` before reading from disk or sending over D-Bus.
+pub fn sanitize_restore_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_RESTORE_TOKEN_LEN {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Load a saved ScreenCast restore token, refusing symlinks and non-regular files.
+pub fn load_restore_token_from(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    if meta.len() > (MAX_RESTORE_TOKEN_LEN as u64) * 2 {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    sanitize_restore_token(&raw)
+}
+
+/// Atomically persist a ScreenCast restore token with mode `0600` (dir `0700`, no symlinks).
+pub fn save_restore_token_to(path: &Path, token: &str) -> io::Result<()> {
+    let clean = sanitize_restore_token(token)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid restore token"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing parent dir"))?;
+    if !parent.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    let pmeta = fs::symlink_metadata(parent)?;
+    if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing non-directory state parent",
+        ));
+    }
+    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "refusing to overwrite symlink",
+            ));
+        }
+    }
+
+    let seq = TOKEN_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = parent.join(format!(".{RESTORE_TOKEN_FILENAME}.{pid}.{seq}.tmp"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    let write_res = (|| -> io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(clean.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn remove_restore_token_at(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +321,40 @@ mod tests {
             STOP_SHORTCUT_ID
         )
         .is_ok());
+    }
+
+    #[test]
+    fn restore_token_sanitize_persist_and_reject_symlinks() {
+        assert_eq!(
+            sanitize_restore_token("  tok_abc-123\n"),
+            Some("tok_abc-123".to_string())
+        );
+        assert_eq!(sanitize_restore_token(""), None);
+        assert_eq!(sanitize_restore_token("bad\ntoken"), None);
+        assert_eq!(sanitize_restore_token(&"x".repeat(MAX_RESTORE_TOKEN_LEN + 1)), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("think-and-do");
+        let tok_path = state_dir.join(RESTORE_TOKEN_FILENAME);
+
+        save_restore_token_to(&tok_path, "tok_xyz_99").unwrap();
+        assert_eq!(load_restore_token_from(&tok_path), Some("tok_xyz_99".to_string()));
+        let mode = fs::symlink_metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = fs::symlink_metadata(&state_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        // Overwrite updates cleanly.
+        save_restore_token_to(&tok_path, "tok_new_42").unwrap();
+        assert_eq!(load_restore_token_from(&tok_path), Some("tok_new_42".to_string()));
+
+        // Symlink refused for both read and write.
+        let link = state_dir.join("link-token");
+        std::os::unix::fs::symlink(&tok_path, &link).unwrap();
+        assert_eq!(load_restore_token_from(&link), None);
+        assert!(save_restore_token_to(&link, "tok_evil").is_err());
+
+        remove_restore_token_at(&tok_path);
+        assert_eq!(load_restore_token_from(&tok_path), None);
     }
 }
