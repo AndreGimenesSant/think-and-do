@@ -946,9 +946,10 @@ BarWidget {
     }
   }
 
-  // 1. Top Floating Companion Orb + Status Pill + Inline Notice Bubble
-  // Positioned cleanly below the display notch (margins.top: Style.space(44)) and
-  // smoothly dodges left/right when activeCursor works near the top band.
+  // 1. Floating Companion Orb + Status Pill + Inline Notice Bubble
+  // Full-screen transparent overlay masked strictly to `orbColumn` (100% click-through
+  // elsewhere) so the orb glides smoothly in 2D to the opposite quadrant of active actions
+  // or annotations, then returns to notch-safe top-center when idle.
   PanelWindow {
     id: companionPill
     visible: root.showTopOrb
@@ -961,46 +962,171 @@ BarWidget {
 
     anchors {
       top: true
+      bottom: true
       left: true
       right: true
     }
-    margins {
-      top: Style.space(44)
+
+    property bool hasDodgeTarget: false
+    property bool dodgeRight: false
+    property bool dodgeBottom: false
+    property bool posInitialized: false
+
+    function finiteCoord(v) {
+      if (v === undefined || v === null || v === "" || typeof v === "boolean") return NaN
+      var n = Number(v)
+      return isFinite(n) ? n : NaN
     }
 
-    implicitHeight: orbColumn.implicitHeight + Style.space(18)
+    function clampUnit(n) {
+      return Math.max(0, Math.min(1, n))
+    }
+
+    function extractFocusPoint() {
+      if (root.activeCursor) {
+        var cx = finiteCoord(root.activeCursor.x)
+        var cy = finiteCoord(root.activeCursor.y)
+        if (isFinite(cx) && isFinite(cy)) {
+          return { x: clampUnit(cx), y: clampUnit(cy) }
+        }
+      }
+      if (root.drawings && root.drawings.length > 0) {
+        var d = root.drawings[root.drawings.length - 1]
+        if (d) {
+          var kind = String(d.kind || "")
+          var dx = finiteCoord(d.x)
+          var dy = finiteCoord(d.y)
+          if (kind === "box" || kind === "highlight" || kind === "ellipse") {
+            var dw = finiteCoord(d.w)
+            var dh = finiteCoord(d.h)
+            if (isFinite(dx) && isFinite(dy)) {
+              return {
+                x: clampUnit(dx + (isFinite(dw) ? dw / 2 : 0)),
+                y: clampUnit(dy + (isFinite(dh) ? dh / 2 : 0))
+              }
+            }
+          } else if (kind === "arrow" || kind === "line") {
+            var x2 = finiteCoord(d.x2)
+            var y2 = finiteCoord(d.y2)
+            if (isFinite(x2) && isFinite(y2)) {
+              return { x: clampUnit(x2), y: clampUnit(y2) }
+            }
+            if (isFinite(dx) && isFinite(dy)) {
+              return { x: clampUnit(dx), y: clampUnit(dy) }
+            }
+          } else if (isFinite(dx) && isFinite(dy)) {
+            return { x: clampUnit(dx), y: clampUnit(dy) }
+          }
+        }
+      }
+      return null
+    }
+
+    function updateDodgeState() {
+      var pt = extractFocusPoint()
+      if (pt !== null) {
+        var wasDodging = companionPill.hasDodgeTarget
+        companionPill.hasDodgeTarget = true
+
+        if (root.answerCard !== "") {
+          companionPill.dodgeRight = false
+        } else if (pt.x < 0.45) {
+          companionPill.dodgeRight = true
+        } else if (pt.x > 0.55) {
+          companionPill.dodgeRight = false
+        } else if (!wasDodging) {
+          companionPill.dodgeRight = (pt.x < 0.5)
+        }
+
+        if (pt.y < 0.45) {
+          companionPill.dodgeBottom = true
+        } else if (pt.y > 0.55) {
+          companionPill.dodgeBottom = false
+        } else if (!wasDodging) {
+          companionPill.dodgeBottom = (pt.y < 0.5)
+        }
+      } else if (!root.isBusy && !root.hasOverlayItems) {
+        companionPill.hasDodgeTarget = false
+      } else if (root.answerCard !== "") {
+        companionPill.dodgeRight = false
+      }
+    }
+
+    function schedulePosInit() {
+      if (visible && !posInitialized && width > 0 && height > 0) {
+        Qt.callLater(function() {
+          if (companionPill.visible && companionPill.width > 0 && companionPill.height > 0) {
+            companionPill.posInitialized = true
+          }
+        })
+      }
+    }
+
+    Component.onCompleted: {
+      updateDodgeState()
+      schedulePosInit()
+    }
+    onVisibleChanged: {
+      if (!visible) {
+        posInitialized = false
+      } else {
+        updateDodgeState()
+        schedulePosInit()
+      }
+    }
+    onWidthChanged: schedulePosInit()
+    onHeightChanged: schedulePosInit()
+
+    Connections {
+      target: root
+      function onActiveCursorChanged() { companionPill.updateDodgeState() }
+      function onDrawingsChanged() { companionPill.updateDodgeState() }
+      function onIsBusyChanged() { companionPill.updateDodgeState() }
+      function onHasOverlayItemsChanged() { companionPill.updateDodgeState() }
+      function onAnswerCardChanged() { companionPill.updateDodgeState() }
+    }
 
     readonly property real targetOrbX: {
-      var w = Math.max(orbColumn.width, Style.space(220))
-      var center = Math.max(Style.space(16), (companionPill.width - w) / 2)
-      var focusX = -1
-      var focusY = 1
-      if (root.activeCursor) {
-        focusX = Number(root.activeCursor.x || 0.5)
-        focusY = Number(root.activeCursor.y || 1)
-      } else if (root.drawings && root.drawings.length > 0) {
-        var lastD = root.drawings[root.drawings.length - 1]
-        focusX = Number(lastD.x || 0.5)
-        focusY = Number(lastD.y || 1)
-      }
-      if (focusX >= 0 && focusY < 0.34) {
-        if (focusX < 0.55) {
-          return Math.max(Style.space(16), companionPill.width - w - Style.space(24))
+      var orbW = Math.max(orbColumn.implicitWidth, orbColumn.width, Style.space(220))
+      var sideSafe = Style.space(24)
+      var centerX = Math.max(sideSafe, (companionPill.width - orbW) / 2)
+      var maxX = Math.max(sideSafe, companionPill.width - orbW - sideSafe)
+      if (!companionPill.hasDodgeTarget) {
+        if (root.answerCard !== "") {
+          var cardW = Math.max(answerPanel.width, answerPanel.implicitWidth)
+          return Math.max(sideSafe, Math.min(centerX, companionPill.width - cardW - orbW - Style.space(36)))
         }
-        return Style.space(24)
+        return centerX
       }
-      return center
+      return (companionPill.dodgeRight && root.answerCard === "") ? maxX : sideSafe
+    }
+
+    readonly property real targetOrbY: {
+      var orbH = Math.max(orbColumn.implicitHeight, orbColumn.height, Style.space(80))
+      var topSafe = Style.space(44)
+      var bottomSafe = Style.space(24)
+      var maxY = Math.max(topSafe, companionPill.height - orbH - bottomSafe)
+      return (companionPill.hasDodgeTarget && companionPill.dodgeBottom) ? maxY : topSafe
     }
 
     Column {
       id: orbColumn
       x: companionPill.targetOrbX
-      anchors.top: parent.top
+      y: companionPill.targetOrbY
       spacing: Style.space(6)
 
       Behavior on x {
+        enabled: companionPill.posInitialized
         NumberAnimation {
-          duration: 280
+          duration: Style.duration(320)
+          easing.type: Easing.OutCubic
+        }
+      }
+
+      Behavior on y {
+        enabled: companionPill.posInitialized
+        NumberAnimation {
+          duration: Style.duration(320)
           easing.type: Easing.OutCubic
         }
       }

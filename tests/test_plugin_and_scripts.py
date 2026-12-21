@@ -115,12 +115,17 @@ def test_qml_plaintext_3mode_approve_and_theme_invariants():
     ):
         assert token in qml
 
-    # Notch-safe positioning, horizontal dodging, click-through mask, permanent Listening badge.
+    # Notch-safe positioning, 2D opposite-quadrant dodging, click-through mask, Listening badge.
     for token in (
-        "top: Style.space(44)",
-        "focusY < 0.34",
-        "focusX < 0.55",
-        "duration: 280",
+        "var topSafe = Style.space(44)",
+        "pt.x < 0.45",
+        "pt.x > 0.55",
+        "pt.y < 0.45",
+        "pt.y > 0.55",
+        "Behavior on x",
+        "Behavior on y",
+        "enabled: companionPill.posInitialized",
+        "Style.duration(320)",
         "Easing.OutCubic",
         "visible: root.handsFree && !root.recording",
         'tr("Listening", "Ouvindo")',
