@@ -141,7 +141,7 @@ class LoopConfig:
 class SafetyConfig:
     drive_allowed: bool = True
     confirmations: bool = False
-    # Per build plan: defaults to `confirmations` unless explicitly set in `[safety]`.
+    # Defaults to `confirmations` unless explicitly set in `[safety]`.
     confirm_close_quit: bool = False
     takeover_threshold_px: int = 48
 
@@ -175,8 +175,8 @@ class Config:
     language: str = "en-US"
     coord_space: str = "auto"
     frames_per_turn: int = 1
-    max_frame_width: int = 1280
-    jpeg_quality: int = 70
+    max_frame_width: int = 1152
+    jpeg_quality: int = 65
     app_response_timeout_s: float = 1.8
     loop: LoopConfig = field(default_factory=LoopConfig)
     safety: SafetyConfig = field(default_factory=SafetyConfig)
@@ -531,8 +531,8 @@ def load_config_from_mapping(
         raw.get("coord_space", "auto"), "coord_space", ALLOWED_COORD_SPACES
     )
     frames_per_turn = _require_int(raw.get("frames_per_turn", 1), "frames_per_turn", 1, 2)
-    max_frame_width = _require_int(raw.get("max_frame_width", 1280), "max_frame_width", 640, 2560)
-    jpeg_quality = _require_int(raw.get("jpeg_quality", 70), "jpeg_quality", 40, 95)
+    max_frame_width = _require_int(raw.get("max_frame_width", 1152), "max_frame_width", 640, 2560)
+    jpeg_quality = _require_int(raw.get("jpeg_quality", 65), "jpeg_quality", 40, 95)
     app_response_timeout_s = _require_float(
         raw.get("app_response_timeout_s", 1.8), "app_response_timeout_s", 0.5, 10.0
     )

@@ -2072,6 +2072,7 @@ def build_daemon_env() -> dict[str, str]:
                         env["HYPRLAND_INSTANCE_SIGNATURE"] = candidates[0].name
     if not env.get("XDG_CURRENT_DESKTOP", "").strip() and env.get("HYPRLAND_INSTANCE_SIGNATURE"):
         env["XDG_CURRENT_DESKTOP"] = "Hyprland"
+    env["THINK_AND_DO_LANG"] = detect_lang()
     return env
 
 

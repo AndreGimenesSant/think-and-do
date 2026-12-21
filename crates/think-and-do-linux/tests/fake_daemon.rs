@@ -103,7 +103,7 @@ fn read_only_daemon_rejects_drive_switch_and_action_batch() {
             "e_1",
             json!({
                 "session_id": "sess_ro",
-                "engine_version": "0.1.0",
+                "engine_version": "1.0.0",
                 "mode": "guide",
                 "provider_label": "fake:test",
                 "coord_space": "norm1000",
@@ -236,7 +236,7 @@ fn drive_daemon_roundtrip_replace_approve_and_halt() {
             "e_1",
             json!({
                 "session_id": "sess_drv",
-                "engine_version": "0.1.0",
+                "engine_version": "1.0.0",
                 "mode": "drive",
                 "provider_label": "fake:test",
                 "coord_space": "norm1000",

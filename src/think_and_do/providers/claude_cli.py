@@ -1,6 +1,5 @@
 """Claude Code CLI adapter (`claude-cli:` / `claude-code:`).
 
-Adapted from the owner-authored seed per `docs/spec/reuse.md`:
 - Ships no default model (`DEFAULT_MODEL = ""`; omits `--model` when empty).
 - Uses `$XDG_RUNTIME_DIR/think-and-do/ephemeral-frames/` (`0700` dirs, `0600` files).
 - Trust-checks binary and kills subprocess immediately on any disallowed tool or
@@ -87,7 +86,10 @@ def _find_claude(explicit: str | None = None) -> str:
             "/usr/bin/claude",
             "/usr/local/bin/claude",
             str(Path.home() / ".local/bin/claude"),
+            str(Path.home() / ".local/share/mise/shims/claude"),
             str(Path.home() / ".npm-global/bin/claude"),
+            str(Path.home() / ".bun/bin/claude"),
+            str(Path.home() / ".claude/local/claude"),
         ),
     )
 

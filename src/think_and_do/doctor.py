@@ -173,6 +173,15 @@ async def run_doctor_async(
                 "found" if found else "not installed (optional)",
             )
         )
+    for tool in ("pactl", "playerctl"):
+        found = shutil.which(tool)
+        checks.append(
+            CheckItem(
+                tool,
+                "ok" if found else "warn",
+                "found" if found else "not installed (optional audio/media helper)",
+            )
+        )
 
     host_bin = Path.home() / ".local/bin/think-and-do-linux"
     checks.append(

@@ -1,6 +1,5 @@
 """Google Antigravity CLI adapter (`agy:` / `antigravity:`).
 
-Adapted from the owner-authored seed per `docs/spec/reuse.md`:
 - Uses `$XDG_RUNTIME_DIR/think-and-do/ephemeral-frames/` (`0700` dirs, `0600` files).
 - Ships no default model (`DEFAULT_MODEL = ""`).
 - Trust-checks the `agy` binary and kills the subprocess immediately on any
@@ -88,6 +87,8 @@ def _find_agy(explicit: str | None = None) -> str:
             "/usr/bin/agy",
             "/usr/local/bin/agy",
             str(Path.home() / ".local/bin/agy"),
+            str(Path.home() / ".local/share/mise/shims/agy"),
+            str(Path.home() / ".bun/bin/agy"),
         ),
     )
 

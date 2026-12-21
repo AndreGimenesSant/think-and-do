@@ -11,7 +11,7 @@ Please preserve these invariants in every pull request:
 3. **Zero hardcoded default models:** `provider = ""` is the default on disk. Never hardcode a vendor model ID as a silent fallback in code or scripts.
 4. **Hardware-friendly builds:** Pass `-j2` to `cargo` commands so contributors on 8 GiB fanless laptops do not hit OOM during compilation, and clean `crates/think-and-do-linux/target` afterward when disk is tight.
 5. **Privacy hygiene:** Never commit personal home paths, usernames, private/CGNAT IP addresses, emails, tokens, logs, or screenshots. Automated tests must use deterministic fakes and mock sockets (never real LLMs or local Whisper transcription).
-6. **Clean-room modularity:** Keep functions focused, typed, and well-tested; avoid pulling in unused dependencies.
+6. **Focused modularity:** Keep functions focused, typed, and well-tested; avoid pulling in unused dependencies.
 
 ## Development Setup
 

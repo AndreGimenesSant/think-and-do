@@ -1,6 +1,6 @@
 """Think and Do — local-first AI desktop copilot for Omarchy Linux."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 PROTOCOL_VERSION = 1
 PROTOCOL_NAME = "tad.ipc/1"
 

@@ -110,7 +110,7 @@ class SafetyPolicy:
         confirm_close_quit: bool | None = None,
     ) -> None:
         self.confirmations = bool(confirmations)
-        # Per build plan: defaults to `confirmations` unless explicitly specified.
+        # Defaults to `confirmations` unless explicitly specified.
         self.confirm_close_quit = (
             self.confirmations if confirm_close_quit is None else bool(confirm_close_quit)
         )

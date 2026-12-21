@@ -78,7 +78,9 @@ def _find_codex(explicit: str | None = None) -> str:
             "/usr/bin/codex",
             "/usr/local/bin/codex",
             str(Path.home() / ".local/bin/codex"),
+            str(Path.home() / ".local/share/mise/shims/codex"),
             str(Path.home() / ".npm-global/bin/codex"),
+            str(Path.home() / ".bun/bin/codex"),
         ),
     )
 

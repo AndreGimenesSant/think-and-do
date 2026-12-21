@@ -6,12 +6,16 @@ Speak or type a request, and Think and Do can **act** on your screen (`Drive`), 
 
 ## Highlights
 
-- **Wayland-native single Rust host (`think-and-do-linux`):** Captures frames via `xdg-desktop-portal` + PipeWire (SHM-only, zero X11, zero AT-SPI), injects input via Wayland virtual keyboard/pointer protocols with evdev XKB keymaps, and registers a hardware-grade `GlobalShortcuts` emergency stop.
+- **Zero-picker native Hyprland capture (`grim`):** Starts immediately with **no monitor picker dialog**, reads the focused monitor directly from Hyprland's IPC socket (`j/monitors`, HiDPI & rotation aware), follows the active monitor automatically in multi-monitor setups, and writes JPEGs strictly to stdout in memory (zero disk screenshots). Automatically falls back to `xdg-desktop-portal` + PipeWire SHM capture on non-Hyprland Wayland compositors or when `grim` is unavailable.
+- **Wayland-native single Rust host (`think-and-do-linux`):** Zero X11 and zero AT-SPI. Injects input via Wayland virtual keyboard/pointer protocols with evdev XKB keymaps and registers a hardware-grade `GlobalShortcuts` emergency stop (`Super + Shift + Esc`).
 - **Closed-loop Python Brain Engine (`think-and-do`):** Verifies screen changes after actions, splits `type` + `return` to detect and repair typos, caps tab creation (`max_new_tabs = 1`), detects repeat/scroll loops, and enforces strict read-only modes.
 - **Local-only IPC (`tad.ipc/1`):** NDJSON over `$XDG_RUNTIME_DIR/think-and-do/brain.sock` (`2 MiB` max line) and `control.sock` (`64 KiB` max line), directory `0700`, files/sockets `0600`, peer UID verified via `SO_PEERCRED`.
 - **Three Live Modes:** Switch between **Drive**, **Guide**, and **Answer** from the bar widget, voice, or CLI without restarting screen capture.
-- **Hands-Free `"Hey Do"` Voice & Barge-In:** Pure-Python `EnergyVAD` (0% GPU in silence), optional local Superwhisper STT (hard `20 s` cap protecting fanless laptops), zero-token stop/approve/mode commands, FIFO chaining queue, and atomic mid-action steering.
-- **Omarchy Theme & Language Integration:** Quickshell bar plugin (`plugin/omarchy/`) follows Omarchy theme colors (`Commons.Color.popups.*`), clears display notches (`margins.top: Style.space(44)`), dodges the active cursor near the top band, renders a permanent `Listening` / `Ouvindo` badge, and switches live between English (`en-US`) and Portuguese (`pt-BR`).
+- **Text-first out of the box (voice optional):** Silent text input in the bar popup and CLI works immediately **without Superwhisper** (`stt_backend = "none"` is auto-configured when Superwhisper isn't installed). When Superwhisper is installed, you also unlock optional push-to-talk and hands-free **`"Hey Do"`** voice control (pure-Python `EnergyVAD`, 0% GPU in silence, hard `20 s` cap).
+- **45s Conversational Follow-Up & Speaker-Bleed Shield:** After replying, hands-free stays in a 45-second follow-up window so you can continue naturally without repeating the wake phrase. Uses `pactl` + MPRIS playback detection to filter speaker bleed and handle instant 0-token `"pause"` / `"resume"` media commands.
+- **2D Opposite-Quadrant Floating Orb & Omarchy Theme:** Quickshell bar plugin (`plugin/omarchy/`) follows Omarchy theme colors (`Commons.Color.popups.*`), keeps the entire overlay click-through except the orb (`mask: Region { item: orbColumn }`), glides smoothly in **X and Y to the opposite quadrant** of active actions or annotations so it never covers what Think and Do is clicking, returns to notch-safe top-center when idle, avoids colliding with the right-side Answer card, and switches live between English (`en-US`) and Portuguese (`pt-BR`).
+
+See [docs/architecture.md](docs/architecture.md) for the full technical overview.
 
 ## Architecture
 
@@ -21,13 +25,13 @@ flowchart LR
     Voice["Voice Coordinator (think-and-do-voice)"]
     Host["Rust Desktop Host (think-and-do-linux)"]
     Brain["Python Brain Engine (think-and-do)"]
-    Wayland["Hyprland / Wayland Portals / PipeWire"]
+    Wayland["Hyprland / Wayland / Portals / PipeWire"]
     Provider["Configured AI Provider (CLI, API, or Local)"]
 
     UI -->|"execDetached / state JSON"| Voice
     Voice -->|"tad.ipc/1 control.sock (0600)"| Host
     Host <-->|"tad.ipc/1 brain.sock (0600, SO_PEERCRED)"| Brain
-    Host <-->|"ScreenCast, GlobalShortcuts, Virtual Input"| Wayland
+    Host <-->|"grim + j/monitors, Virtual Input, GlobalShortcuts"| Wayland
     Brain -->|"Frames + Grammar Prompt"| Provider
 ```
 
@@ -39,12 +43,15 @@ flowchart LR
 | **Guide (`guide`)** | Draws click-through boxes, arrows, circles, numbered steps, and labels to teach you. | **Blocked** (enforced by both engine and Rust host) |
 | **Answer (`answer`)** | Answers questions about what is currently on screen in a scrollable right-side card. | **Blocked** (enforced by both engine and Rust host) |
 
-## Hands-Free Voice, Queue & Mid-Action Steering
+## Hands-Free Voice, Follow-Up, Speaker-Bleed Shield & Steering
 
-Voice capture is optional and uses `pw-record` (PipeWire, mono 16 kHz) plus pure-Python `EnergyVAD`. Set `stt_backend = "none"` in `[voice]` if you prefer text-only control.
+Voice capture is **optional** and uses `pw-record` (PipeWire, mono 16 kHz) plus pure-Python `EnergyVAD`. Without Superwhisper, `install.sh` automatically sets `stt_backend = "none"` and text control works out of the box.
 
 - **Wake phrase:** Say **`Hey Do`** (fuzzy-matched for natural speech variants such as `"Ei, dou"`, `"Hey, Doe"`, `"Eidu"`, or `"Think and Do"`). Bare `"do"` in ordinary sentences is ignored.
+- **45s conversational follow-up:** After answering or completing a step, hands-free stays open for 45 seconds (`voice.handsfree_followup_s`) so you can speak follow-ups directly without repeating the wake phrase.
+- **Speaker-bleed shield:** Detects active audio playback via `pactl` and MPRIS to ignore accidental ambient chatter from videos/calls, while keeping explicit wake phrases and zero-token media commands responsive.
 - **Zero-token local commands:**
+  - Media control: `"pause"` / `"pausa"` / `"resume"` / `"continua"` via MPRIS.
   - Stop & clear queue: `"stop"`, `"never mind"`, `"para"`, `"cancela"`, `"chega"`, `"arrête"`, `"stopp"`, `"стоп"`, `"止めて"`, `"停止"`, `"멈춰"`, `"रुको"`, `"إلغاء"`.
   - Approvals: `"allow"` / `"yes"` / `"permitir"` / `"sim"` or `"deny"` / `"no"` / `"negar"` / `"não"`.
   - Mode switch: `"drive mode"`, `"guide mode"`, `"answer mode"` (`"modo drive"`, `"modo guia"`, `"modo resposta"`).
@@ -58,11 +65,13 @@ Think and Do ships with **zero hardcoded default models**. Pick your provider an
 
 | Category | Spec Format | Secret / Auth |
 | :--- | :--- | :--- |
-| Subscription CLIs | `agy:<model>`, `claude-cli:<model>`, `codex:<model>` | CLI login (`agy models` listed dynamically in setup) |
+| Subscription CLIs | `claude-cli:opus`, `claude-cli:sonnet`, `claude-cli:`, `agy:<model>`, `codex:<model>` | CLI login (blank model uses the CLI's own active default; `agy models` listed dynamically in setup) |
 | Direct APIs | `gemini:<model>`, `openai:<model>`, `anthropic:<model>`, `openrouter:<model>` | `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` |
 | Local / Custom OpenAI-Compatible | `ollama:<vision-model>`, `lmstudio:<vision-model>`, `openai-compatible:<vision-model>` | Optional `OPENAI_COMPATIBLE_API_KEY`; non-loopback URLs require `https://` |
 
-Secrets are stored in `~/.config/think-and-do/env` (`chmod 600`) and passed directly to the hardened systemd user service via `EnvironmentFile`.
+CLI discovery automatically checks standard Omarchy/Linux user locations (`~/.local/bin`, `~/.local/share/mise/shims`, `~/.npm-global/bin`, `~/.bun/bin`, and `~/.claude/local/claude`) while preserving executable trust checks.
+
+API keys are stored in `~/.config/think-and-do/env` (`chmod 600`) and passed directly to the hardened systemd user service via `EnvironmentFile`.
 
 ## Installation (Omarchy Linux)
 
@@ -74,13 +83,13 @@ cd think-and-do
 
 What the installer does:
 
-1. Checks required system packages (`python`, `rust`, `clang`, `pkgconf`, `gcc`, `libpipewire`, `pipewire`, `pipewire-audio`) and installs only what is missing.
+1. Checks required system packages (`python`, `rust`, `clang`, `pkgconf`, `gcc`, `libpipewire`, `pipewire`, `pipewire-audio`, `grim`) and installs only what is missing.
 2. Creates `.venv` and installs `think-and-do` editable.
 3. Builds `crates/think-and-do-linux` with `--release -j2` (memory-safe for 8 GiB laptops) and cleans `target/` when `--clean-build` is passed.
 4. Installs `~/.local/bin/think-and-do`, `think-and-do-linux`, `think-and-do-voice`, desktop entry `io.thinkanddo.app.desktop`, and the Omarchy shell widget in `~/.config/omarchy/plugins/andregimenessant.think-and-do/`.
-5. Runs the interactive provider/model & language wizard (never silently selects a paid model).
+5. Runs the interactive provider/model & language wizard (never silently selects a paid model; automatically sets `stt_backend = "none"` if Superwhisper isn't installed).
 6. Appends missing Hyprland keybindings to `~/.config/hypr/bindings.lua` with a private backup, `luac -p` syntax check, `hyprctl reload`, and automatic rollback if `hyprctl configerrors` reports any error.
-7. Installs and starts `think-and-do-brain.service` (`UMask=0077`, `NoNewPrivileges=true`, Unix socket only) and runs `think-and-do doctor --ping`.
+7. Installs and starts `think-and-do-brain.service` (`UMask=0077`, `NoNewPrivileges=true`, user tool `PATH` configured for `mise`/npm/bun/cargo, Unix socket only) and runs `think-and-do doctor --ping`.
 
 ### Common Commands
 
@@ -91,7 +100,7 @@ What the installer does:
 # Non-interactive install (keeps existing config or auto-detects CLI; else leaves provider="")
 ./scripts/omarchy/install.sh --non-interactive --clean-build
 
-# Verify Wayland, portals, PipeWire, keybindings, runtime perms, and live model inference
+# Verify Wayland, grim capture, audio helpers, runtime perms, and live model inference
 think-and-do doctor --ping
 
 # Clean uninstall (stops voice/queue/host/service; keeps ~/.config/think-and-do & bindings.lua)
@@ -114,10 +123,10 @@ Moving the mouse more than **`48 px`** during an active **Drive** job immediatel
 
 Configuration lives in `~/.config/think-and-do/config.toml` (`0600`). Working-directory configs are never loaded automatically. Key sections:
 
-- Top-level: `provider`, `language` (`"en-US"` | `"pt-BR"`), `coord_space`, `frames_per_turn`, `max_frame_width`, `jpeg_quality`, `app_response_timeout_s`.
+- Top-level: `provider`, `language` (`"en-US"` | `"pt-BR"`), `coord_space`, `frames_per_turn`, `max_frame_width` (default `1152`), `jpeg_quality` (default `65`), `app_response_timeout_s`.
 - `[loop]`: `max_turns_drive`, `max_turns_readonly`, `max_seconds_drive`, `max_seconds_readonly`, `max_new_tabs`, `verify_typing`, `max_type_retries`, `max_identical_turns`, `max_tokens`.
 - `[safety]`: `drive_allowed`, `confirmations`, `confirm_close_quit`, `takeover_threshold_px`.
-- `[voice]`: `stt_backend` (`"superwhisper"` | `"none"`), `max_seconds` (`5..=20`), `pause_ms`, `handsfree_wake_word`, `wake_words`, `handsfree_followup_s`.
+- `[voice]`: `stt_backend` (`"superwhisper"` | `"none"`), `max_seconds` (`5..=20`), `pause_ms`, `handsfree_wake_word`, `wake_words`, `handsfree_followup_s` (default `45`).
 - `[providers]`, `[providers.base_urls]`, `[providers.ollama]`.
 
 CLI commands: `think-and-do serve`, `doctor [--ping] [--json]`, `setup`, `run --mode <drive|guide|answer> --text <prompt>`, `status`, `stop`, `version`.
@@ -125,7 +134,8 @@ CLI commands: `think-and-do serve`, `doctor [--ping] [--json]`, `setup`, `run --
 ## Safety & Privacy
 
 - **Zero TCP exposure:** All local IPC runs over `0600` Unix sockets verified with `SO_PEERCRED`.
-- **Credential protection:** Secret redaction runs before truncation; `env` and `config.toml` enforce `0600`; temporary screenshots in `ephemeral-frames/` are deleted immediately after each turn.
+- **Zero disk screenshots from capture:** `grim` streams strictly through stdout into memory; CLI provider invocations use `$XDG_RUNTIME_DIR/think-and-do/ephemeral-frames/` (`0700`/`0600`) and delete frames immediately after each turn.
+- **Credential protection:** Secret redaction runs before truncation; `env` and `config.toml` enforce `0600`.
 - **Plain-text overlay:** QML overlay text uses `textFormat: Text.PlainText` everywhere to prevent rich-text or link injection.
 - **Prompt & action defenses:** Hard-deny command rules, configurable close/quit confirmations (`confirm_close_quit`), self-launch guard, and host-enforced read-only modes.
 
@@ -133,13 +143,14 @@ See [SECURITY.md](SECURITY.md) for details and private vulnerability reporting.
 
 ## Português (PT-BR) — Início Rápido
 
-Copiloto de desktop e instrutor visual nativo para **Omarchy Linux** (Hyprland + Wayland), usando apenas sockets Unix locais (`tad.ipc/1`, sem portas TCP) e **sem modelo de IA padrão embutido**.
+Copiloto de desktop e instrutor visual nativo para **Omarchy Linux** (Hyprland + Wayland), com captura nativa **zero-picker via `grim`** (inicia direto sem seletor de monitor e acompanha o monitor focado, com fallback automático para `xdg-desktop-portal` + PipeWire), sockets Unix locais (`tad.ipc/1`, sem portas TCP) e **sem modelo de IA padrão embutido**.
 
 - **Instalar (seguro para laptops de 8 GB RAM):**
   ```bash
   ./scripts/omarchy/install.sh --clean-build
   ```
-- **Trocar provedor/modelo ou idioma (`en-US` / `pt-BR`):**
+- **Funciona em modo texto sem Superwhisper:** se o Superwhisper não estiver instalado, o instalador configura `stt_backend = "none"` automaticamente; você usa tudo pelo popup silencioso de texto na barra ou CLI. Voz e mãos-livres são opcionais.
+- **Trocar provedor/modelo (ex.: `claude-cli:opus`, `claude-cli:sonnet`, `claude-cli:`, `agy:`, `codex:`, APIs diretas ou Ollama/LM Studio) ou idioma (`en-US` / `pt-BR`):**
   ```bash
   ./scripts/omarchy/install.sh --configure-only
   ```
@@ -148,8 +159,9 @@ Copiloto de desktop e instrutor visual nativo para **Omarchy Linux** (Hyprland +
   think-and-do doctor --ping
   ```
 - **Modos:** **Drive** (executa com verificação), **Guide** (desenha setas e passos sem clicar) e **Answer** (responde em cartão flutuante sem agir).
+- **Orb inteligente 2D:** flutua com máscara click-through e desliza automaticamente para o **quadrante oposto** da ação ou anotação (sem cobrir o que está sendo clicado), voltando ao topo-centro abaixo do notch quando ocioso.
 - **Atalhos:** `Super + Shift + Esc` (parada de emergência), `Super + Shift + V` (falar por voz, opcional com Superwhisper), ou mova o mouse `> 48 px` em modo Drive para reassumir o controle.
-- **Mãos-livres:** diga **`Hey Do`** (ou `"Ei, dou"`), use `"e depois..."` para enfileirar ações, corrija no meio da tarefa sem parar a fila, ou diga `"para"` / `"cancela"` para interromper com 0 tokens.
+- **Mãos-livres:** diga **`Hey Do`** (ou `"Ei, dou"`), continue falando direto por até **45 s** após cada resposta, conte com escudo anti-vazamento de áudio dos alto-falantes (`pactl` + MPRIS) e controle `"pausa"` / `"continua"` com 0 tokens, use `"e depois..."` para enfileirar ações, corrija no meio da tarefa sem parar a fila, ou diga `"para"` / `"cancela"` para interromper com 0 tokens.
 - **Desinstalar (mantém `~/.config/think-and-do/` e `bindings.lua`):**
   ```bash
   ./scripts/omarchy/uninstall.sh

@@ -1,6 +1,6 @@
 [package]
 name = "think-and-do-linux"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 description = "Wayland-only desktop host daemon for Think and Do speaking tad.ipc/1"

@@ -62,8 +62,8 @@ if [ ! -t 0 ]; then
   NON_INTERACTIVE=1
 fi
 
-# Include ~/.cargo/bin and ~/.local/bin so rustup / user-installed CLIs are detected cleanly.
-export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
+# Include standard Omarchy/Linux user tool directories so mise/npm/bun/cargo CLIs are detected.
+export PATH="${HOME}/.local/bin:${HOME}/.local/share/mise/shims:${HOME}/.npm-global/bin:${HOME}/.bun/bin:${HOME}/.cargo/bin:${PATH}"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -167,7 +167,7 @@ cli_badge() {
     return
   fi
   if [ "$#" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
-    if timeout 2 "$bin" "$@" >/dev/null 2>&1; then
+    if timeout 5 "$bin" "$@" >/dev/null 2>&1; then
       printf '[detected & signed in]'
       return
     fi
@@ -184,7 +184,7 @@ claude_badge() {
   fi
   if command -v timeout >/dev/null 2>&1; then
     local out=""
-    out="$(timeout 2 claude auth status 2>/dev/null || true)"
+    out="$(timeout 5 claude auth status 2>/dev/null || true)"
     if printf '%s' "$out" | grep -q '"loggedIn"[[:space:]]*:[[:space:]]*true'; then
       printf '[detected & signed in]'
       return
@@ -287,8 +287,8 @@ provider = "${provider}"
 language = "${lang}"
 coord_space = "auto"
 frames_per_turn = 1
-max_frame_width = 1280
-jpeg_quality = 70
+max_frame_width = 1152
+jpeg_quality = 65
 app_response_timeout_s = 1.8
 
 [loop]
@@ -458,7 +458,7 @@ run_setup_wizard() {
     2)
       echo "    Enter a Claude model alias/ID or leave blank for the CLI's own setting."
       local m=""
-      read -r -p "    Claude Code model [leave blank for CLI default]: " m
+      read -r -p "    Claude Code model (e.g. opus, sonnet, haiku, or leave blank for CLI default): " m
       selected_provider="claude-cli:${m}"
       if ! command -v claude >/dev/null 2>&1; then
         amber "    Note: 'claude' CLI not found yet. Install Claude Code CLI and run 'claude auth login'."
@@ -614,6 +614,7 @@ After=graphical-session.target network-online.target
 Type=simple
 WorkingDirectory=%h/.local/state/think-and-do
 EnvironmentFile=-%h/.config/think-and-do/env
+Environment="PATH=%h/.local/bin:%h/.local/share/mise/shims:%h/.npm-global/bin:%h/.bun/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=%h/.local/bin/think-and-do serve
 UMask=0077
 NoNewPrivileges=true
@@ -770,7 +771,7 @@ else
 fi
 
 # Step 3: Build single Wayland-only Rust host crate (memory-safe -j2)
-bold "==> Building think-and-do-linux (Wayland virtual input + PipeWire, -j2)"
+bold "==> Building think-and-do-linux (grim zero-picker + Wayland virtual input + PipeWire fallback, -j2)"
 cargo build \
   --manifest-path "${REPO_DIR}/crates/think-and-do-linux/Cargo.toml" \
   --release \

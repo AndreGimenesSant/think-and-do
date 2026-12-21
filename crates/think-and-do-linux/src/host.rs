@@ -90,7 +90,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
     let mut replace = false;
     let mut chained: Option<String> = None;
     let mut runtime_dir: Option<PathBuf> = None;
-    let mut max_frame_width: u32 = 1280;
+    let mut max_frame_width: u32 = 1152;
     let mut takeover_px: u32 = 48;
     let mut seconds: u64 = 120;
     let mut fake = false;
@@ -307,13 +307,79 @@ fn run_control_client(args: &CliArgs) -> Result<bool, String> {
     }
 }
 
-fn detect_ui_lang() -> &'static str {
-    let lang = env::var("LANG").unwrap_or_default().to_ascii_lowercase();
-    if lang.starts_with("pt") {
-        "pt"
-    } else {
-        "en"
+fn config_toml_path() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg.trim());
+        if p.is_absolute() {
+            return Some(p.join("think-and-do").join("config.toml"));
+        }
     }
+    let home = env::var("HOME").ok()?;
+    let p = PathBuf::from(home.trim());
+    if !p.is_absolute() {
+        return None;
+    }
+    Some(p.join(".config").join("think-and-do").join("config.toml"))
+}
+
+/// Extract top-level `language = "..."` from `config.toml`, ignoring sections and inline comments.
+fn parse_config_language(raw: &str) -> Option<&'static str> {
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((key, val_part)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "language" {
+            continue;
+        }
+        let rest = val_part.trim_start();
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let after_open = &rest[quote.len_utf8()..];
+        let end_idx = after_open.find(quote)?;
+        let val = after_open[..end_idx].trim().to_ascii_lowercase();
+        if val.starts_with("pt") {
+            return Some("pt");
+        }
+        if val.starts_with("en") {
+            return Some("en");
+        }
+        return None;
+    }
+    None
+}
+
+fn detect_ui_lang() -> &'static str {
+    if let Ok(explicit) = env::var("THINK_AND_DO_LANG") {
+        let low = explicit.trim().to_ascii_lowercase();
+        if !low.is_empty() {
+            return if low.starts_with("pt") { "pt" } else { "en" };
+        }
+    }
+    if let Some(path) = config_toml_path() {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Some(lang) = parse_config_language(&raw) {
+                return lang;
+            }
+        }
+    }
+    for var in ["LC_ALL", "LANG"] {
+        if let Ok(val) = env::var(var) {
+            let low = val.trim().to_ascii_lowercase();
+            if !low.is_empty() {
+                return if low.starts_with("pt") { "pt" } else { "en" };
+            }
+        }
+    }
+    "en"
 }
 
 struct Waiter {
@@ -1723,7 +1789,7 @@ fn publish_frame(
 ) -> Result<(), String> {
     let encoded = backends
         .frame_source
-        .encode_latest(args.max_frame_width, 70)?;
+        .encode_latest(args.max_frame_width, 65)?;
     *frame_seq += 1;
     let cursor = if args.fake {
         Some((640.0, 416.0))
@@ -1913,5 +1979,20 @@ mod tests {
             .unwrap()
             .ends_with(" — \"ok\", pronto!"));
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn parse_config_language_handles_quotes_comments_and_sections() {
+        assert_eq!(parse_config_language("language = \"pt-BR\"\n"), Some("pt"));
+        assert_eq!(
+            parse_config_language("# comment\nprovider = \"agy:\"\nlanguage = 'en-US' # inline\n"),
+            Some("en")
+        );
+        assert_eq!(
+            parse_config_language("[voice]\nlanguage = \"pt-BR\"\n"),
+            None
+        );
+        assert_eq!(parse_config_language("provider = \"agy:\"\n"), None);
+        assert_eq!(parse_config_language("language = \"fr-FR\"\n"), None);
     }
 }
