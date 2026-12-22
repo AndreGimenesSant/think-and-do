@@ -89,7 +89,7 @@ def test_claude_cli_omits_model_when_empty_and_cleans_ephemeral_dir(
         'if [ -n "$ANTHROPIC_API_KEY" ]; then exit 2; fi\n'
         'for a in "$@"; do if [ "$a" = "--model" ]; then exit 3; fi; done\n'
         'echo \'{"type":"system","subtype":"init"}\'\n'
-        "echo '"
+        "printf '%s\\n' '"
         '{"type":"assistant","message":{"content":[{"type":"text","text":"click 100 200\\n"}]}}\'\n'
         "echo '"
         '{"type":"result","is_error":false,"usage":{"input_tokens":42,"output_tokens":7}}\'\n',

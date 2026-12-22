@@ -119,7 +119,7 @@ def test_stream_trimmed_env_quota_kill_and_ephemeral_cleanup(
         "  exit 1\n"
         "fi\n"
         'echo \'{"event":"init"}\'\n'
-        "echo '"
+        "printf '%s\\n' '"
         '{"event":"step_update","step_update":'
         '{"step_type":"agent_response","text_delta":"click 10 20\\n"}}\'\n'
         "echo '"
